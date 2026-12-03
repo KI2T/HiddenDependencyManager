@@ -14,7 +14,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("HiddenDependencyManager")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Debug")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+882ce5466147351522e6977f3aec49f5a1912259")]
 [assembly: System.Reflection.AssemblyProductAttribute("HiddenDependencyManager")]
 [assembly: System.Reflection.AssemblyTitleAttribute("HiddenDependencyManager")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

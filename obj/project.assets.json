@@ -336,11 +336,11 @@
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager-source (1)\\HiddenDependencyManager\\HiddenDependencyManager.csproj",
+      "projectUniqueName": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager\\HiddenDependencyManager.csproj",
       "projectName": "HiddenDependencyManager",
-      "projectPath": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager-source (1)\\HiddenDependencyManager\\HiddenDependencyManager.csproj",
+      "projectPath": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager\\HiddenDependencyManager.csproj",
       "packagesPath": "C:\\Users\\Tony\\.nuget\\packages\\",
-      "outputPath": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager-source (1)\\HiddenDependencyManager\\obj\\",
+      "outputPath": "E:\\`MyProjects\\Useful software\\HiddenDependencyManager\\obj\\",
       "projectStyle": "PackageReference",
       "fallbackFolders": [
         "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
