@@ -1,5 +1,5 @@
 # HiddenDependencyManager
-A little more invasive dependency manager for Java projects. Analyzes build.gradle file and shows all used libs. 
+A little more invasive dependency manager for Java projects. Analyzes build.gradle/pom.xml file and shows all used libs. 
 Useful for changing versions manually to fight CVEs and keep the compatibility with other components.
 
 With "Analyze hidden dependencies" checkbox enabled it runs a **gradle dependency insight ** therefore the project has to be buildable!
@@ -9,7 +9,7 @@ With "Analyze hidden dependencies" checkbox **DISabled ** it simply analyzes the
 
 Changing a version adds a line in "Pending changes" section for easy copypasting.
 
-"Update automatically" button changes the build.gradle file. USE IT AT YOUR OWN RISK (better not use it at all)
+"Update automatically" button changes the build/pom file. USE IT AT YOUR OWN RISK (better not use it at all)
 
 "Spring boot version" dropdown at the top allows changing Spring boot version. That allows tracking which spring components are compatible or not (not compatible will be highlighted in red)
 Its purpose is to manage components which version numbers dont match the spring boot version number directly (for example spring-beans or spring-expression) so you dont have to look it up in the version compatibility table yourself.
