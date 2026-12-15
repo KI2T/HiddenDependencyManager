@@ -21,6 +21,18 @@ internal static class BuildGradleParser
         "(?:ext\\s*\\[\\s*['\\\"](?<name>[^'\\\"]+)['\\\"]\\s*\\]|ext\\.(?<name2>[A-Za-z0-9_.-]+))\\s*=\\s*['\\\"](?<value>[^'\\\"]+)['\\\"]",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
+    private static readonly Regex JavaCompatibilityAssignmentRegex = new(
+        @"^\s*(?:java\.)?(?<name>sourceCompatibility|targetCompatibility|javaVersion|options\.release)\s*=\s*(?<value>.+?)\s*;?\s*$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex JavaToolchainLanguageVersionRegex = new(
+        @"\blanguageVersion\s*(?:=\s*JavaLanguageVersion\.of\s*\(|\.set\s*\(\s*JavaLanguageVersion\.of\s*\()\s*['""]?(?<version>\d+)['""]?\s*\)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+    private static readonly Regex JavaReleaseSetRegex = new(
+        @"\boptions\.release\.set\s*\(\s*['""]?(?<version>\d+)['""]?\s*\)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
     private static readonly HashSet<string> DependencyConfigurations = new(StringComparer.OrdinalIgnoreCase)
     {
         "implementation", "api", "compileOnly", "runtimeOnly", "runtime", "compile",
@@ -29,7 +41,7 @@ internal static class BuildGradleParser
         "providedCompile", "providedRuntime", "classpath"
     };
 
-    public static GradleFileAnalysis Parse(string filePath, string text)
+    public static BuildFileAnalysis Parse(string filePath, string text)
     {
         string? bootVersion = null;
         bool hasDependencyManagement = false;
@@ -38,13 +50,14 @@ internal static class BuildGradleParser
         var warnings = new List<string>();
         string[] lines = text.Replace("\r\n", "\n", StringComparison.Ordinal).Replace('\r', '\n').Split('\n');
 
-        // Read simple ext property overrides first, regardless of where they appear in the file.
+        // Read ext property overrides and Java compatibility settings before resolving dependencies.
         foreach (string propertyLine in lines)
         {
             string trimmedPropertyLine = propertyLine.Trim();
             if (trimmedPropertyLine.Length == 0 || trimmedPropertyLine.StartsWith("//", StringComparison.Ordinal))
                 continue;
-            Match propertyMatch = PropertyOverrideRegex.Match(Regex.Replace(propertyLine, @"\s+//.*$", ""));
+            string cleanPropertyLine = Regex.Replace(propertyLine, @"\s+//.*$", "").Trim();
+            Match propertyMatch = PropertyOverrideRegex.Match(cleanPropertyLine);
             if (propertyMatch.Success)
             {
                 string name = propertyMatch.Groups["name"].Success
@@ -52,6 +65,23 @@ internal static class BuildGradleParser
                     : propertyMatch.Groups["name2"].Value;
                 properties[name] = propertyMatch.Groups["value"].Value;
             }
+
+            // Gradle Java plugin settings are usually declared directly, not through ext properties.
+            // Capture the common Groovy/Kotlin DSL forms without evaluating the build script.
+            Match compatibilityMatch = JavaCompatibilityAssignmentRegex.Match(cleanPropertyLine);
+            if (compatibilityMatch.Success && TryNormalizeJavaVersionValue(compatibilityMatch.Groups["value"].Value, out string normalizedVersion))
+            {
+                string key = compatibilityMatch.Groups["name"].Value;
+                properties[key] = normalizedVersion;
+            }
+
+            Match toolchainMatch = JavaToolchainLanguageVersionRegex.Match(cleanPropertyLine);
+            if (toolchainMatch.Success)
+                properties["toolchain.languageVersion"] = toolchainMatch.Groups["version"].Value;
+
+            Match releaseSetMatch = JavaReleaseSetRegex.Match(cleanPropertyLine);
+            if (releaseSetMatch.Success)
+                properties["options.release"] = releaseSetMatch.Groups["version"].Value;
         }
 
         for (int index = 0; index < lines.Length; index++)
@@ -142,18 +172,64 @@ internal static class BuildGradleParser
                 RequestedVersion = requestedVersion,
                 OriginalLine = line,
                 OriginalLineNumber = index + 1,
+                IsRuntimeDependency = IsRuntimeConfiguration(configuration),
                 ParseWarning = parseWarning
             });
         }
 
-        return new GradleFileAnalysis
+        return new BuildFileAnalysis
         {
             FilePath = Path.GetFullPath(filePath),
             SpringBootVersion = bootVersion,
-            HasDependencyManagementPlugin = hasDependencyManagement,
+            HasSpringBootBomManagement = hasDependencyManagement,
             PropertyOverrides = properties,
             Dependencies = dependencies,
             Warnings = warnings
         };
     }
+
+    private static bool TryNormalizeJavaVersionValue(string rawValue, out string normalizedVersion)
+    {
+        normalizedVersion = string.Empty;
+        string value = rawValue.Trim().TrimEnd(';').Trim();
+
+        Match javaVersionConstant = Regex.Match(value, @"\bVERSION_(?<version>1[_\.](?<legacy>\d+)|(?<modern>\d+))\b", RegexOptions.IgnoreCase);
+        if (javaVersionConstant.Success)
+        {
+            normalizedVersion = javaVersionConstant.Groups["legacy"].Success
+                ? javaVersionConstant.Groups["legacy"].Value
+                : javaVersionConstant.Groups["modern"].Value;
+            return true;
+        }
+
+        Match factoryCall = Regex.Match(value,
+            @"(?:JavaLanguageVersion\s*\.\s*of|JavaVersion\s*\.\s*toVersion)\s*\(\s*['""]?(?<version>1\.\d+|\d+)['""]?\s*\)",
+            RegexOptions.IgnoreCase);
+        if (factoryCall.Success)
+        {
+            normalizedVersion = factoryCall.Groups["version"].Value;
+            return true;
+        }
+
+        Match numericValue = Regex.Match(value, @"^['""]?(?<version>1\.\d+|\d+)['""]?$");
+        if (numericValue.Success)
+        {
+            normalizedVersion = numericValue.Groups["version"].Value;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsRuntimeConfiguration(string configuration)
+    {
+        if (configuration.StartsWith("test", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Equals("compileOnly", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Contains("annotationProcessor", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Equals("classpath", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return true;
+    }
+
 }

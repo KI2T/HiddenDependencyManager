@@ -1,16 +1,92 @@
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
+using HiddenDependencyManager.Models;
 
 namespace HiddenDependencyManager.Services;
 
 internal sealed class BomResolver
 {
     private readonly MavenCentralClient _maven;
+    private readonly Action<string, string>? _log;
     private readonly Dictionary<string, Dictionary<string, string>> _resolvedPomCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Dictionary<string, string>> _pomPropertiesCache = new(StringComparer.OrdinalIgnoreCase);
     private IReadOnlyDictionary<string, string> _activePropertyOverrides = new Dictionary<string, string>();
 
-    public BomResolver(MavenCentralClient maven) => _maven = maven;
+    public BomResolver(MavenCentralClient maven, Action<string, string>? log = null)
+    {
+        _maven = maven;
+        _log = log;
+    }
+
+    /// <summary>
+    /// Resolves the effective dependencyManagement entries declared by a Maven project:
+    /// inherited parent management, imported BOMs, and direct entries in the selected POM.
+    /// Direct entries in the project POM take precedence over inherited/imported entries.
+    /// </summary>
+    public async Task<IReadOnlyDictionary<string, string>> ResolveMavenProjectManagedVersionsAsync(
+        BuildFileAnalysis analysis,
+        CancellationToken cancellationToken)
+    {
+        _resolvedPomCache.Clear();
+        _pomPropertiesCache.Clear();
+        _activePropertyOverrides = analysis.PropertyOverrides;
+
+        var managed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (!string.IsNullOrWhiteSpace(analysis.MavenParentGroupId) &&
+            !string.IsNullOrWhiteSpace(analysis.MavenParentArtifactId) &&
+            !string.IsNullOrWhiteSpace(analysis.MavenParentVersion))
+        {
+            string parentCoordinate = $"{analysis.MavenParentGroupId}:{analysis.MavenParentArtifactId}:{analysis.MavenParentVersion}";
+            try
+            {
+                _log?.Invoke("INFO", $"Resolving Maven parent dependencyManagement: {parentCoordinate}");
+                Dictionary<string, string> inherited = await ResolvePomAsync(
+                    analysis.MavenParentGroupId!, analysis.MavenParentArtifactId!, analysis.MavenParentVersion!, visited, cancellationToken);
+                Copy(inherited, managed);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke("WARN", $"Could not resolve parent dependencyManagement from {parentCoordinate}: {ex.Message}");
+            }
+        }
+
+        var importedByProject = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (MavenBomImport import in analysis.ImportedMavenBoms)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string coordinate = $"{import.Group}:{import.Artifact}:{import.Version}";
+            try
+            {
+                _log?.Invoke("INFO", $"Resolving imported Maven BOM: {coordinate}");
+                Dictionary<string, string> imported = await ResolvePomAsync(
+                    import.Group, import.Artifact, import.Version, visited, cancellationToken);
+                foreach ((string key, string value) in imported)
+                    importedByProject.TryAdd(key, value); // First imported BOM wins on duplicate coordinates.
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _log?.Invoke("WARN", $"Could not resolve imported BOM {coordinate}: {ex.Message}");
+            }
+        }
+        Copy(importedByProject, managed); // Project imports override inherited parent management.
+
+        // The project's own dependencyManagement entries have the highest precedence.
+        foreach ((string coordinate, string version) in analysis.ManagedVersions)
+            managed[coordinate] = version;
+
+        _log?.Invoke("SUCCESS", $"Resolved {managed.Count:N0} effective Maven dependencyManagement versions.");
+        return managed;
+    }
 
     public async Task<IReadOnlyDictionary<string, string>> ResolveSpringBootBomAsync(
         string bootVersion,
@@ -67,9 +143,13 @@ internal sealed class BomResolver
                             properties[pair.Key] = pair.Value;
                     }
                 }
-                catch
+                catch (OperationCanceledException)
                 {
-                    // Parent POMs may be unavailable in Maven Central. Continue with the child POM.
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _log?.Invoke("WARN", $"Parent POM {parentGroup}:{parentArtifact}:{parentVersion} could not be resolved: {ex.Message}");
                 }
             }
         }
@@ -111,6 +191,7 @@ internal sealed class BomResolver
         XElement? dependencies = dependencyManagement is null ? null : Child(dependencyManagement, "dependencies");
         if (dependencies is not null)
         {
+            var importedManaged = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var normalDependencies = new List<(string Group, string Artifact, string Version)>();
             foreach (XElement dependency in dependencies.Elements().Where(element => element.Name.LocalName == "dependency"))
             {
@@ -128,11 +209,15 @@ internal sealed class BomResolver
                     {
                         Dictionary<string, string> imported = await ResolvePomAsync(depGroup, depArtifact, depVersion, visited, cancellationToken);
                         foreach (var pair in imported)
-                            managed[pair.Key] = pair.Value;
+                            importedManaged.TryAdd(pair.Key, pair.Value); // First imported BOM wins.
                     }
-                    catch
+                    catch (OperationCanceledException)
                     {
-                        // A missing imported BOM must not prevent other managed versions from being shown.
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Invoke("WARN", $"Imported BOM {depGroup}:{depArtifact}:{depVersion} could not be resolved: {ex.Message}");
                     }
                 }
                 else
@@ -141,7 +226,10 @@ internal sealed class BomResolver
                 }
             }
 
-            // Entries declared directly by this BOM override entries imported from nested BOMs.
+            // Imported BOMs override parent management. The first imported BOM wins when
+            // multiple imports manage the same artifact; local entries override all imports.
+            foreach (var pair in importedManaged)
+                managed[pair.Key] = pair.Value;
             foreach (var entry in normalDependencies)
                 managed[$"{entry.Group}:{entry.Artifact}"] = entry.Version;
         }
@@ -164,6 +252,12 @@ internal sealed class BomResolver
                 return projectVersion;
             return match.Value;
         });
+    }
+
+    private static void Copy(IReadOnlyDictionary<string, string> source, IDictionary<string, string> destination)
+    {
+        foreach ((string key, string value) in source)
+            destination[key] = value;
     }
 
     private static XElement? Child(XElement element, string localName) =>

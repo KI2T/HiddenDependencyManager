@@ -18,7 +18,14 @@ internal sealed class DependencyItem
     public string? BomVersion { get; set; }
     public string? MetadataError { get; set; }
     public string? ParseWarning { get; init; }
+    public bool IsMavenPlugin { get; init; }
+    public bool IsRuntimeDependency { get; set; } = true;
+    public IReadOnlyList<string> MavenExclusions { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> AvailableVersions { get; set; } = Array.Empty<string>();
+    public JavaCompatibilityResult? JavaCompatibility { get; set; }
+    public bool JavaCompatibilityAnalyzed { get; set; }
+    public string? JavaCompatibilityError { get; set; }
+    public bool JavaArtifactFoundOnline { get; set; }
 
     public bool IsUnverified => MetadataError is not null || ParseWarning is not null || BomVersion is null;
     private string ComparisonVersion => !string.IsNullOrWhiteSpace(RequestedVersion) ? RequestedVersion : CurrentManagedVersion ?? "";
@@ -62,12 +69,20 @@ internal sealed class VersionOption
     public string Display => IsBomPreferred ? Version + "   ★ BOM" : Version;
 }
 
-internal sealed class GradleFileAnalysis
+internal sealed class BuildFileAnalysis
 {
     public string FilePath { get; init; } = "";
+    public bool IsMavenPom { get; init; }
+    public Dictionary<string, string> ManagedVersions { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public string? MavenParentGroupId { get; init; }
+    public string? MavenParentArtifactId { get; init; }
+    public string? MavenParentVersion { get; init; }
+    public List<MavenBomImport> ImportedMavenBoms { get; init; } = [];
     public string? SpringBootVersion { get; init; }
-    public bool HasDependencyManagementPlugin { get; init; }
+    public bool HasSpringBootBomManagement { get; init; }
     public Dictionary<string, string> PropertyOverrides { get; init; } = new(StringComparer.OrdinalIgnoreCase);
     public List<DependencyItem> Dependencies { get; init; } = [];
     public List<string> Warnings { get; init; } = [];
 }
+
+internal sealed record MavenBomImport(string Group, string Artifact, string Version);

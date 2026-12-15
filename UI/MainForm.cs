@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using System.Xml.Linq;
 using HiddenDependencyManager.Models;
 using HiddenDependencyManager.Services;
 using HiddenDependencyManager.Storage;
@@ -9,13 +10,20 @@ internal sealed class MainForm : Form
 {
     private const string SpringBootPluginGroup = "org.springframework.boot";
     private const string SpringBootPluginArtifact = "spring-boot-gradle-plugin";
+    private const string SpringBootBomArtifact = "spring-boot-dependencies";
+    private string? _loadedBootArtifact;
 
     private readonly TextBox _filePathTextBox = new();
     private readonly Button _browseButton = new();
     private readonly Button _analyzeButton = new();
     private readonly Button _refreshButton = new();
+    private readonly Button _visibleColumnsButton = new();
     private readonly ComboBox _springBootComboBox = new();
+    private readonly ComboBox _buildJdkComboBox = new();
+    private readonly ComboBox _targetRuntimeComboBox = new();
     private readonly CheckBox _hiddenDependenciesCheckBox = new();
+    private readonly CheckBox _javaCompatibilityCheckBox = new();
+    private readonly JavaReleaseCatalog _javaReleaseCatalog = new();
     private readonly Label _bootLabel = new();
     private readonly Label _statusLabel = new();
     private readonly DataGridView _dependenciesGrid = new();
@@ -29,13 +37,14 @@ internal sealed class MainForm : Form
     private readonly MavenCentralClient _maven;
     private readonly BomResolver _bomResolver;
     private readonly HiddenDependencyResolver _hiddenDependencyResolver;
-    private GradleFileAnalysis? _analysis;
+    private BuildFileAnalysis? _analysis;
     private List<DependencyItem> _displayDependencies = [];
     private IReadOnlyDictionary<string, string> _currentManagedVersions = new Dictionary<string, string>();
     private IReadOnlyDictionary<string, string> _managedVersions = new Dictionary<string, string>();
     private bool _currentBomLoaded;
     private bool _busy;
     private bool _suppressBootEvent;
+    private bool _suppressJavaEvents;
     private bool _gridReady;
     private bool _renderingGrid;
     private bool _fileUpdateInProgress;
@@ -44,7 +53,7 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "Hidden Dependency Manager — build.gradle analyzer";
+        Text = "Hidden Dependency Manager — Gradle / Maven dependency analyzer";
         StartPosition = FormStartPosition.CenterScreen;
         MinimumSize = new Size(1180, 700);
         Size = new Size(1580, 950);
@@ -53,15 +62,19 @@ internal sealed class MainForm : Form
         StoragePaths.EnsureDirectories();
         _cache = new HttpCache(StoragePaths.DatabasePath);
         _maven = new MavenCentralClient(_cache, AppendLog);
-        _bomResolver = new BomResolver(_maven);
+        _bomResolver = new BomResolver(_maven, AppendLog);
         _hiddenDependencyResolver = new HiddenDependencyResolver(_maven, AppendLog);
 
         BuildLayout();
         ConfigureGrid();
-        AppendLog("INFO", "Ready. Select a build.gradle or build.gradle.kts file.");
+        AppendLog("INFO", "Ready. Select build.gradle, build.gradle.kts, or pom.xml.");
         AppendLog("INFO", "The selected build file is modified only when you press Update automatically in Pending changes. The application never starts Gradle or Java.");
         AppendLog("INFO", "Hidden dependency mode resolves Maven POM metadata; it does not execute Gradle variant or conflict resolution.");
-        Shown += async (_, _) => await LoadSpringBootVersionsAsync();
+        Shown += async (_, _) =>
+        {
+            await LoadSpringBootVersionsAsync();
+            await LoadJavaVersionsAsync();
+        };
         FormClosing += (_, _) => _operationCts?.Cancel();
     }
 
@@ -75,7 +88,7 @@ internal sealed class MainForm : Form
             Padding = new Padding(10)
         };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 68));
-        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 58));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
 
@@ -91,7 +104,7 @@ internal sealed class MainForm : Form
 
         var fileLabel = new Label
         {
-            Text = "Gradle build file (automatic updates available)",
+            Text = "Build file (build.gradle, build.gradle.kts, or pom.xml; automatic updates available)",
             Dock = DockStyle.Fill,
             Font = new Font(Font, FontStyle.Bold),
             TextAlign = ContentAlignment.MiddleLeft
@@ -109,9 +122,9 @@ internal sealed class MainForm : Form
         pathRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
 
         _filePathTextBox.Dock = DockStyle.Fill;
-        _filePathTextBox.PlaceholderText = @"D:\Projects\MyApp\build.gradle";
+        _filePathTextBox.PlaceholderText = @"D:\Projects\MyApp\pom.xml";
         _filePathTextBox.Margin = new Padding(0, 2, 8, 2);
-        _filePathTextBox.TextChanged += (_, _) => InvalidateAnalysisIfFileChanged();
+        _filePathTextBox.TextChanged += (_, _) => { InvalidateAnalysisIfFileChanged(); UpdateBuildModeUi(); };
 
         _browseButton.Text = "Browse...";
         _browseButton.Dock = DockStyle.Fill;
@@ -131,14 +144,17 @@ internal sealed class MainForm : Form
         var platformPanel = new TableLayoutPanel
         {
             Dock = DockStyle.Fill,
-            ColumnCount = 5,
-            RowCount = 1,
-            Padding = new Padding(8, 5, 8, 5),
+            ColumnCount = 6,
+            RowCount = 2,
+            Padding = new Padding(8, 4, 8, 4),
             BackColor = SystemColors.ControlLight
         };
-        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 130));
-        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 230));
-        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 205));
+        platformPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        platformPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
+        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
+        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 190));
+        platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 195));
         platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         platformPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 155));
 
@@ -159,10 +175,17 @@ internal sealed class MainForm : Form
         _hiddenDependenciesCheckBox.AutoSize = true;
         _hiddenDependenciesCheckBox.Checked = false;
         _hiddenDependenciesCheckBox.Margin = new Padding(6, 0, 4, 0);
+        _javaCompatibilityCheckBox.Text = "Analyze Java compatibility";
+        _javaCompatibilityCheckBox.Dock = DockStyle.Fill;
+        _javaCompatibilityCheckBox.AutoSize = true;
+        _javaCompatibilityCheckBox.Checked = false;
+        _javaCompatibilityCheckBox.Enabled = false;
+        _javaCompatibilityCheckBox.Margin = new Padding(6, 0, 4, 0);
+        _javaCompatibilityCheckBox.CheckedChanged += JavaCompatibilityCheckBox_CheckedChanged;
 
         _bootLabel.Dock = DockStyle.Fill;
         _bootLabel.TextAlign = ContentAlignment.MiddleLeft;
-        _bootLabel.Text = "Waiting for build.gradle analysis";
+        _bootLabel.Text = "Waiting for build file analysis";
         _bootLabel.ForeColor = SystemColors.GrayText;
 
         _refreshButton.Text = "Refresh online data";
@@ -170,11 +193,46 @@ internal sealed class MainForm : Form
         _refreshButton.Enabled = true;
         _refreshButton.Click += async (_, _) => await RefreshOnlineDataAsync();
 
+        ConfigureJavaComboBox(_buildJdkComboBox);
+        ConfigureJavaComboBox(_targetRuntimeComboBox);
+        _buildJdkComboBox.SelectedIndexChanged += JavaVersionComboBox_SelectedIndexChanged;
+        _targetRuntimeComboBox.SelectedIndexChanged += JavaVersionComboBox_SelectedIndexChanged;
+
+        var buildJdkLabel = new Label
+        {
+            Text = "Build JDK",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        var targetRuntimeLabel = new Label
+        {
+            Text = "Target Runtime",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        var javaHint = new Label
+        {
+            Text = "Bytecode compatibility check; JARs are downloaded only when enabled.",
+            Dock = DockStyle.Fill,
+            TextAlign = ContentAlignment.MiddleLeft,
+            ForeColor = SystemColors.GrayText,
+            AutoEllipsis = true
+        };
+
         platformPanel.Controls.Add(bootTitle, 0, 0);
         platformPanel.Controls.Add(_springBootComboBox, 1, 0);
         platformPanel.Controls.Add(_hiddenDependenciesCheckBox, 2, 0);
-        platformPanel.Controls.Add(_bootLabel, 3, 0);
-        platformPanel.Controls.Add(_refreshButton, 4, 0);
+        platformPanel.Controls.Add(_javaCompatibilityCheckBox, 3, 0);
+        platformPanel.Controls.Add(_bootLabel, 4, 0);
+        platformPanel.Controls.Add(_refreshButton, 5, 0);
+        platformPanel.Controls.Add(buildJdkLabel, 0, 1);
+        platformPanel.Controls.Add(_buildJdkComboBox, 1, 1);
+        platformPanel.Controls.Add(targetRuntimeLabel, 2, 1);
+        platformPanel.Controls.Add(_targetRuntimeComboBox, 3, 1);
+        platformPanel.Controls.Add(javaHint, 4, 1);
+        platformPanel.SetColumnSpan(javaHint, 2);
 
         var split = new SplitContainer
         {
@@ -182,7 +240,29 @@ internal sealed class MainForm : Form
             Orientation = Orientation.Horizontal,
             SplitterWidth = 6
         };
-        split.Panel1.Controls.Add(_dependenciesGrid);
+        var gridContainer = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            ColumnCount = 1,
+            RowCount = 2,
+            Margin = new Padding(0)
+        };
+        gridContainer.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
+        gridContainer.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+        var gridToolbar = new Panel
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Padding(0, 2, 0, 2)
+        };
+        _visibleColumnsButton.Text = "Visible columns";
+        _visibleColumnsButton.Width = 125;
+        _visibleColumnsButton.Dock = DockStyle.Right;
+        _visibleColumnsButton.Click += (_, _) => ShowVisibleColumnsDialog();
+        gridToolbar.Controls.Add(_visibleColumnsButton);
+        gridContainer.Controls.Add(gridToolbar, 0, 0);
+        gridContainer.Controls.Add(_dependenciesGrid, 0, 1);
+        split.Panel1.Controls.Add(gridContainer);
 
         var logLayout = new TableLayoutPanel
         {
@@ -308,6 +388,78 @@ internal sealed class MainForm : Form
         };
     }
 
+    private void ShowVisibleColumnsDialog()
+    {
+        var originalVisibility = _dependenciesGrid.Columns
+            .Cast<DataGridViewColumn>()
+            .ToDictionary(column => column.Name, column => column.Visible, StringComparer.OrdinalIgnoreCase);
+
+        using var dialog = new Form
+        {
+            Text = "Visible columns",
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MinimizeBox = false,
+            MaximizeBox = false,
+            ShowInTaskbar = false,
+            ClientSize = new Size(360, 430)
+        };
+
+        var listPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false,
+            AutoScroll = true,
+            Padding = new Padding(12, 10, 8, 8)
+        };
+
+        foreach (DataGridViewColumn column in _dependenciesGrid.Columns.Cast<DataGridViewColumn>().OrderBy(c => c.DisplayIndex))
+        {
+            var checkBox = new CheckBox
+            {
+                Text = column.HeaderText,
+                Checked = column.Visible,
+                AutoSize = true,
+                Tag = column.Name,
+                Margin = new Padding(3, 5, 3, 5)
+            };
+            checkBox.CheckedChanged += (_, _) =>
+            {
+                if (dialog.IsDisposed)
+                    return;
+                string columnName = (string)checkBox.Tag!;
+                if (_dependenciesGrid.Columns.Contains(columnName))
+                    _dependenciesGrid.Columns[columnName].Visible = checkBox.Checked;
+            };
+            listPanel.Controls.Add(checkBox);
+        }
+
+        var buttonsPanel = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Bottom,
+            Height = 48,
+            FlowDirection = FlowDirection.RightToLeft,
+            Padding = new Padding(8),
+            WrapContents = false
+        };
+        var okButton = new Button { Text = "OK", Width = 85, DialogResult = DialogResult.OK };
+        var cancelButton = new Button { Text = "Cancel", Width = 85, DialogResult = DialogResult.Cancel };
+        buttonsPanel.Controls.Add(okButton);
+        buttonsPanel.Controls.Add(cancelButton);
+        dialog.Controls.Add(listPanel);
+        dialog.Controls.Add(buttonsPanel);
+        dialog.AcceptButton = okButton;
+        dialog.CancelButton = cancelButton;
+
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            foreach ((string name, bool visible) in originalVisibility)
+                if (_dependenciesGrid.Columns.Contains(name))
+                    _dependenciesGrid.Columns[name].Visible = visible;
+        }
+    }
+
     private void ConfigureGrid()
     {
         _dependenciesGrid.Dock = DockStyle.Fill;
@@ -323,27 +475,30 @@ internal sealed class MainForm : Form
         _dependenciesGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
         _dependenciesGrid.EditMode = DataGridViewEditMode.EditOnEnter;
 
-        AddTextColumn("Group", "Group", 225);
-        AddTextColumn("Artifact", "Artifact", 255);
-        AddTextColumn("Scope", "Scope", 170);
-        AddTextColumn("Version", "Current version", 120);
-        AddTextColumn("Requested", "Requested", 115);
-        AddTextColumn("BomVersion", "BOM version", 120);
+        AddTextColumn("Group", "Group", 165);
+        AddTextColumn("Artifact", "Artifact", 190);
+        AddTextColumn("Scope", "Scope", 105);
+        AddTextColumn("Version", "Current version", 105);
+        AddTextColumn("Requested", "Requested", 95);
+        AddTextColumn("BomVersion", "BOM version", 95);
+        AddTextColumn("CompatibilityStatus", "Compatibility status", 210);
+        AddTextColumn("CompatibleJava", "Compatible Java", 135);
+        AddTextColumn("FoundOnline", "Found online", 85);
 
         var versionColumn = new DataGridViewComboBoxColumn
         {
             Name = "SelectVersion",
             HeaderText = "Select version",
-            Width = 190,
+            Width = 165,
             FlatStyle = FlatStyle.Flat,
             DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton,
             SortMode = DataGridViewColumnSortMode.NotSortable,
             ReadOnly = false
         };
         _dependenciesGrid.Columns.Add(versionColumn);
-        AddTextColumn("OriginalLine", "Original build.gradle line", 560);
+        AddTextColumn("OriginalLine", "Original declaration", 560);
         _dependenciesGrid.Columns["OriginalLine"].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-        _dependenciesGrid.Columns["OriginalLine"].MinimumWidth = 300;
+        _dependenciesGrid.Columns["OriginalLine"].MinimumWidth = 230;
 
         foreach (DataGridViewColumn column in _dependenciesGrid.Columns)
         {
@@ -382,8 +537,8 @@ internal sealed class MainForm : Form
     {
         using var dialog = new OpenFileDialog
         {
-            Title = "Select build.gradle",
-            Filter = "Gradle build files (build.gradle; build.gradle.kts)|build.gradle;build.gradle.kts|All files (*.*)|*.*",
+            Title = "Select a build file",
+            Filter = "Supported build files (pom.xml;build.gradle;build.gradle.kts)|pom.xml;build.gradle;build.gradle.kts|Maven POM (pom.xml)|pom.xml|Gradle build files|build.gradle;build.gradle.kts|All files (*.*)|*.*",
             CheckFileExists = true,
             Multiselect = false
         };
@@ -401,45 +556,51 @@ internal sealed class MainForm : Form
         string path = _filePathTextBox.Text.Trim().Trim('"');
         if (!File.Exists(path))
         {
-            MessageBox.Show(this, "Select an existing build.gradle or build.gradle.kts file.", "File not found", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "Select pom.xml, build.gradle, or build.gradle.kts.", "File not found", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
 
-        if (!Path.GetFileName(path).Equals("build.gradle", StringComparison.OrdinalIgnoreCase) &&
-            !Path.GetFileName(path).Equals("build.gradle.kts", StringComparison.OrdinalIgnoreCase))
+        bool isPom = Path.GetFileName(path).Equals("pom.xml", StringComparison.OrdinalIgnoreCase);
+        bool isGradle = Path.GetFileName(path).Equals("build.gradle", StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(path).Equals("build.gradle.kts", StringComparison.OrdinalIgnoreCase);
+        if (!isPom && !isGradle)
         {
-            MessageBox.Show(this, "The selected file must be named build.gradle or build.gradle.kts.", "Invalid file", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(this, "The selected file must be named pom.xml, build.gradle, or build.gradle.kts.", "Invalid file", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
-
         _operationCts?.Cancel();
         _operationCts = new CancellationTokenSource();
         CancellationToken token = _operationCts.Token;
-        SetBusy(true, "Reading build.gradle...");
+        SetBusy(true, isPom ? "Reading pom.xml..." : "Reading build.gradle...");
         _logTextBox.Clear();
         _dependenciesGrid.Rows.Clear();
         _displayDependencies.Clear();
         _pendingSelections.Clear();
         RenderPendingChanges();
         AppendLog("INFO", $"Reading file: {path}");
-        AppendLog("INFO", "No Gradle executable, Wrapper, Java process, build script, or project task will be started.");
+        AppendLog("INFO", "No Maven/Gradle executable, Wrapper, Java process, build script, plugin, or project task will be started.");
 
         try
         {
             string text = await File.ReadAllTextAsync(path, token);
-            GradleFileAnalysis parsed = BuildGradleParser.Parse(path, text);
+            BuildFileAnalysis parsed = isPom ? PomFileParser.Parse(path, text) : BuildGradleParser.Parse(path, text);
             _analysis = parsed;
+            ApplyDetectedJavaVersions(parsed);
             _currentManagedVersions = new Dictionary<string, string>();
             _managedVersions = new Dictionary<string, string>();
             _currentBomLoaded = false;
             _filePathTextBox.Text = parsed.FilePath;
+            UpdateBuildModeUi();
+            await LoadSpringBootVersionsAsync();
 
-            AppendLog("SUCCESS", $"Read {text.Length:N0} characters from build.gradle.");
+            AppendLog("SUCCESS", $"Read {text.Length:N0} characters from {(isPom ? "pom.xml" : "build.gradle") }.");
             _displayDependencies = new List<DependencyItem>(parsed.Dependencies);
-            AppendLog("INFO", $"Found {parsed.Dependencies.Count} explicit external dependency declarations.");
-            AppendLog("INFO", parsed.HasDependencyManagementPlugin
-                ? "io.spring.dependency-management plugin was found. Spring Boot BOM management will be considered."
-                : "io.spring.dependency-management plugin was not found. Boot BOM recommendations are shown as reference only.");
+            if (parsed.IsMavenPom)
+                AppendLog("INFO", "Maven mode: hidden dependencies are resolved from direct project dependencies. Maven build plugins are listed separately and are not treated as application dependencies.");
+            AppendLog("INFO", $"Found {parsed.Dependencies.Count} explicit Maven {(isPom ? "dependency/plugin" : "Gradle dependency")} declarations.");
+            AppendLog("INFO", parsed.IsMavenPom
+                ? (parsed.HasSpringBootBomManagement ? "Spring Boot parent/BOM detected in pom.xml." : "No Spring Boot parent/BOM detected in pom.xml.")
+                : (parsed.HasSpringBootBomManagement ? "io.spring.dependency-management plugin was found. Spring Boot BOM management will be considered." : "io.spring.dependency-management plugin was not found. Boot BOM recommendations are shown as reference only."));
 
             foreach (string warning in parsed.Warnings)
                 AppendLog("WARN", warning);
@@ -463,12 +624,183 @@ internal sealed class MainForm : Form
         }
     }
 
+    private static void ConfigureJavaComboBox(ComboBox comboBox)
+    {
+        comboBox.Dock = DockStyle.Fill;
+        comboBox.DropDownStyle = ComboBoxStyle.DropDownList;
+        comboBox.Enabled = false;
+        comboBox.IntegralHeight = false;
+        comboBox.MaxDropDownItems = 18;
+    }
+
+    private void ApplyDetectedJavaVersions(BuildFileAnalysis analysis)
+    {
+        _suppressJavaEvents = true;
+        try
+        {
+            int? buildJdk = DetectBuildJdkVersion();
+            int? target = DetectTargetRuntimeVersion(analysis);
+            SelectJavaVersion(_buildJdkComboBox, buildJdk?.ToString(), _buildJdkComboBox.Items.Cast<JavaVersionOption>().ToList());
+            SelectJavaVersion(_targetRuntimeComboBox, target?.ToString(), _targetRuntimeComboBox.Items.Cast<JavaVersionOption>().ToList());
+            AppendLog(buildJdk is null ? "WARN" : "INFO", buildJdk is null
+                ? "Build JDK could not be detected from JAVA_HOME; select it manually."
+                : $"Detected Build JDK {buildJdk} from JAVA_HOME.");
+            AppendLog(target is null ? "WARN" : "INFO", target is null
+                ? "Target Runtime could not be inferred from the build file; select it manually."
+                : $"Detected Target Runtime Java {target} from build configuration.");
+        }
+        finally { _suppressJavaEvents = false; }
+    }
+
+    private static int? DetectBuildJdkVersion()
+    {
+        string? javaHome = Environment.GetEnvironmentVariable("JAVA_HOME");
+        if (!string.IsNullOrWhiteSpace(javaHome))
+        {
+            string releaseFile = Path.Combine(javaHome, "release");
+            if (File.Exists(releaseFile))
+            {
+                Match match = Regex.Match(File.ReadAllText(releaseFile), "(?m)^JAVA_VERSION=\"(?<v>[^\"]+)\"");
+                if (match.Success && TryParseJavaFeature(match.Groups["v"].Value, out int version)) return version;
+            }
+        }
+
+        // Maven toolchains.xml selects a compiler/toolchain JDK, not the JVM running Maven.
+        // Do not mislabel it as the Build JDK. If JAVA_HOME is absent, leave the selector unset.
+        return null;
+    }
+
+    private static int? DetectTargetRuntimeVersion(BuildFileAnalysis analysis)
+    {
+        string[] keys = analysis.IsMavenPom
+            ? ["maven.compiler.release", "java.version", "maven.compiler.source", "maven.compiler.target"]
+            : ["options.release", "targetCompatibility", "sourceCompatibility", "javaVersion", "toolchain.languageVersion"];
+        foreach (string key in keys)
+            if (analysis.PropertyOverrides.TryGetValue(key, out string? value) && TryParseJavaFeature(value, out int version))
+                return version;
+        return null;
+    }
+
+    private static bool TryParseJavaFeature(string value, out int version)
+    {
+        version = 0;
+        string text = value.Trim();
+        if (text.StartsWith("1.", StringComparison.Ordinal)) text = text[2..];
+        Match match = Regex.Match(text, @"^(?<v>\d+)");
+        return match.Success && int.TryParse(match.Groups["v"].Value, out version) && version >= 1 && version <= 99;
+    }
+
+    private async Task LoadJavaVersionsAsync()
+    {
+        string? previousBuild = (_buildJdkComboBox.SelectedItem as JavaVersionOption)?.Version.ToString();
+        string? previousRuntime = (_targetRuntimeComboBox.SelectedItem as JavaVersionOption)?.Version.ToString();
+        try
+        {
+            IReadOnlyList<JavaVersionOption> versions = await _javaReleaseCatalog.GetAvailableVersionsAsync(CancellationToken.None);
+            _suppressJavaEvents = true;
+            _buildJdkComboBox.Items.Clear();
+            _targetRuntimeComboBox.Items.Clear();
+            foreach (JavaVersionOption option in versions)
+            {
+                _buildJdkComboBox.Items.Add(option);
+                _targetRuntimeComboBox.Items.Add(option);
+            }
+
+            SelectJavaVersion(_buildJdkComboBox, previousBuild, versions);
+            SelectJavaVersion(_targetRuntimeComboBox, previousRuntime, versions);
+            _suppressJavaEvents = false;
+
+            AppendLog(_javaReleaseCatalog.LastLoadUsedFallback ? "WARN" : "SUCCESS",
+                _javaReleaseCatalog.LastLoadUsedFallback
+                    ? "Adoptium Java release list is unavailable; using the built-in Java version list."
+                    : $"Loaded {versions.Count} Java feature releases from the Adoptium release catalog.");
+        }
+        catch (Exception ex)
+        {
+            _suppressJavaEvents = false;
+            AppendLog("ERROR", $"Could not load Java versions: {ex.Message}");
+        }
+        finally
+        {
+            _buildJdkComboBox.Enabled = !_busy && _buildJdkComboBox.Items.Count > 0;
+            _targetRuntimeComboBox.Enabled = !_busy && _targetRuntimeComboBox.Items.Count > 0;
+        }
+    }
+
+    private static void SelectJavaVersion(ComboBox comboBox, string? previous, IReadOnlyList<JavaVersionOption> versions)
+    {
+        JavaVersionOption? selected = previous is not null
+            ? versions.FirstOrDefault(option => option.Version.ToString() == previous)
+            : null;
+        if (selected is not null)
+            comboBox.SelectedItem = comboBox.Items.Cast<JavaVersionOption>()
+                .FirstOrDefault(option => option.Version == selected.Version);
+        else
+            comboBox.SelectedIndex = -1;
+    }
+
+    private async void JavaVersionComboBox_SelectedIndexChanged(object? sender, EventArgs e)
+    {
+        if (_suppressJavaEvents || !_javaCompatibilityCheckBox.Checked || _analysis is null || _busy)
+            return;
+        await RunJavaCompatibilityFromUiAsync("Rechecking dependencies for the selected Java versions...");
+    }
+
+    private void JavaCompatibilityCheckBox_CheckedChanged(object? sender, EventArgs e)
+    {
+        if (_suppressJavaEvents)
+            return;
+
+        // This checkbox only controls whether the next explicit analysis downloads JARs.
+        // It must never start network activity by itself.
+        if (!_javaCompatibilityCheckBox.Checked)
+            ClearJavaCompatibilityResults(_displayDependencies);
+        RenderDependencies();
+        UpdateJavaCompatibilitySummary();
+    }
+
+    private async Task RunJavaCompatibilityFromUiAsync(string status)
+    {
+        if (_analysis is null || !_javaCompatibilityCheckBox.Checked || _busy)
+            return;
+
+        _operationCts?.Cancel();
+        _operationCts = new CancellationTokenSource();
+        SetBusy(true, status);
+        try
+        {
+            await AnalyzeJavaCompatibilityAsync(_displayDependencies, _operationCts.Token);
+            RenderDependencies();
+            UpdateJavaCompatibilitySummary();
+        }
+        catch (OperationCanceledException)
+        {
+            AppendLog("WARN", "Java compatibility analysis cancelled.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("ERROR", $"Java compatibility analysis failed: {ex}");
+            _statusLabel.Text = "Java compatibility analysis failed — see Activity log";
+        }
+        finally
+        {
+            SetBusy(false);
+        }
+    }
+
+    private static int GetSelectedJavaVersion(ComboBox comboBox) =>
+        comboBox.SelectedItem is JavaVersionOption option ? option.Version : -1;
+
     private async Task LoadSpringBootVersionsAsync()
     {
         try
         {
-            AppendLog("INFO", "Loading Spring Boot Gradle Plugin versions from Maven Central...");
-            IReadOnlyList<string> versions = await _maven.GetVersionsAsync(SpringBootPluginGroup, SpringBootPluginArtifact, CancellationToken.None);
+            string artifact = _analysis?.IsMavenPom == true ? SpringBootBomArtifact : SpringBootPluginArtifact;
+            if (_loadedBootArtifact == artifact && _springBootComboBox.Items.Count > 0)
+                return;
+            AppendLog("INFO", $"Loading Spring Boot {(artifact == SpringBootBomArtifact ? "BOM" : "Gradle Plugin")} versions from Maven Central...");
+            IReadOnlyList<string> versions = await _maven.GetVersionsAsync(SpringBootPluginGroup, artifact, CancellationToken.None);
+            _loadedBootArtifact = artifact;
             _suppressBootEvent = true;
             string? previous = _springBootComboBox.SelectedItem as string;
             _springBootComboBox.Items.Clear();
@@ -499,7 +831,7 @@ internal sealed class MainForm : Form
             if (!_springBootComboBox.Items.Contains(detectedVersion))
                 _springBootComboBox.Items.Insert(0, detectedVersion);
             _springBootComboBox.SelectedItem = detectedVersion;
-            _bootLabel.Text = "Detected in plugins {}";
+            _bootLabel.Text = _analysis?.IsMavenPom == true ? "Detected in Maven parent/BOM" : "Detected in plugins {}";
         }
         else if (_springBootComboBox.Items.Count > 0 && _springBootComboBox.SelectedIndex < 0)
         {
@@ -548,7 +880,12 @@ internal sealed class MainForm : Form
         // Changing the Boot ComboBox changes recommendations only, never the "Current version" column.
         if (!_currentBomLoaded)
         {
-            if (!string.IsNullOrWhiteSpace(originalBootVersion) && _analysis.HasDependencyManagementPlugin)
+            if (_analysis.IsMavenPom)
+            {
+                _currentManagedVersions = await _bomResolver.ResolveMavenProjectManagedVersionsAsync(_analysis, token);
+                _currentBomLoaded = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(originalBootVersion) && _analysis.HasSpringBootBomManagement)
             {
                 try
                 {
@@ -565,7 +902,7 @@ internal sealed class MainForm : Form
             {
                 _currentManagedVersions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 _currentBomLoaded = true;
-                if (!_analysis.HasDependencyManagementPlugin)
+                if (!_analysis.HasSpringBootBomManagement)
                     AppendLog("WARN", "No io.spring.dependency-management plugin detected. The selected Spring Boot BOM is treated as a recommendation only, not as the project's confirmed current version management.");
             }
         }
@@ -574,7 +911,7 @@ internal sealed class MainForm : Form
         {
             _bootLabel.Text = $"Loading BOM {bootVersion}...";
             AppendLog("INFO", $"Resolving selected Spring Boot dependency BOM {bootVersion}...");
-            if (_analysis.HasDependencyManagementPlugin && originalBootVersion is not null &&
+            if (_analysis.HasSpringBootBomManagement && originalBootVersion is not null &&
                 originalBootVersion.Equals(bootVersion, StringComparison.OrdinalIgnoreCase) && _currentBomLoaded)
             {
                 _managedVersions = _currentManagedVersions;
@@ -584,6 +921,14 @@ internal sealed class MainForm : Form
                 try
                 {
                     _managedVersions = await _bomResolver.ResolveSpringBootBomAsync(bootVersion, _analysis.PropertyOverrides, token);
+                    if (_analysis.IsMavenPom)
+                    {
+                        var selected = _managedVersions.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase);
+                        foreach (var pair in _currentManagedVersions)
+                            if (!selected.ContainsKey(pair.Key)) selected[pair.Key] = pair.Value;
+                        foreach (var pair in _analysis.ManagedVersions) selected[pair.Key] = pair.Value;
+                        _managedVersions = selected;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -595,30 +940,44 @@ internal sealed class MainForm : Form
         }
         else
         {
-            _bootLabel.Text = "Spring Boot version not detected";
+            _bootLabel.Text = _analysis.IsMavenPom ? "Maven POM mode" : "Spring Boot version not detected";
         }
 
         _displayDependencies = new List<DependencyItem>(_analysis.Dependencies);
         if (_hiddenDependenciesCheckBox.Checked)
         {
-            AppendLog("INFO", "Hidden dependency analysis enabled. Resolving transitive dependencies from Maven POM files...");
+            IReadOnlyList<DependencyItem> roots = _analysis.IsMavenPom
+                ? _analysis.Dependencies.Where(item => !item.IsMavenPlugin &&
+                    !item.Scope.Equals("Explicit (system)", StringComparison.OrdinalIgnoreCase)).ToList()
+                : _analysis.Dependencies;
+            AppendLog("INFO", _analysis.IsMavenPom
+                ? "Maven hidden dependency analysis enabled. Resolving the dependency graph with Maven nearest-definition conflict handling..."
+                : "Hidden dependency analysis enabled. Resolving transitive dependencies from Maven POM files...");
             IReadOnlyList<DependencyItem> hidden = await _hiddenDependencyResolver.ResolveAsync(
-                _analysis.Dependencies,
+                roots,
                 _currentManagedVersions,
                 _managedVersions,
-                token);
+                token,
+                useMavenConflictResolution: _analysis.IsMavenPom);
             _displayDependencies.AddRange(hidden);
         }
 
         await LoadArtifactMetadataAsync(_displayDependencies, token);
+        if (_javaCompatibilityCheckBox.Checked)
+            await AnalyzeJavaCompatibilityAsync(_displayDependencies, token);
+        else
+            ClearJavaCompatibilityResults(_displayDependencies);
         RenderDependencies();
 
         int managedCount = _displayDependencies.Count(dependency => dependency.BomVersion is not null);
         int unknownCount = _displayDependencies.Count(dependency => dependency.IsUnverified);
         int hiddenCount = _displayDependencies.Count(dependency => dependency.Scope == "Hidden");
-        _statusLabel.Text = $"{_analysis.Dependencies.Count} explicit | {hiddenCount} hidden | {managedCount} BOM-managed | {unknownCount} unverified";
+        string baseStatus = _analysis.IsMavenPom
+            ? $"{_analysis.Dependencies.Count(item => !item.IsMavenPlugin)} dependencies | {_analysis.Dependencies.Count(item => item.IsMavenPlugin)} plugins | {hiddenCount} hidden | {managedCount} BOM-managed | {unknownCount} unverified"
+            : $"{_analysis.Dependencies.Count} explicit | {hiddenCount} hidden | {managedCount} BOM-managed | {unknownCount} unverified";
+        UpdateJavaCompatibilitySummary(baseStatus);
         if (!string.IsNullOrWhiteSpace(bootVersion) && _bootLabel.Text.StartsWith("Loading", StringComparison.Ordinal))
-            _bootLabel.Text = $"Selected BOM {bootVersion} | file plugin: {_analysis.SpringBootVersion ?? "not detected"}";
+            _bootLabel.Text = $"Selected BOM {bootVersion} | file version: {_analysis.SpringBootVersion ?? "not detected"}";
     }
 
     private async Task LoadArtifactMetadataAsync(IReadOnlyList<DependencyItem> dependencies, CancellationToken token)
@@ -645,7 +1004,8 @@ internal sealed class MainForm : Form
                              item.Artifact.Equals(dependency.Artifact, StringComparison.OrdinalIgnoreCase)))
                 {
                     sameArtifact.AvailableVersions = versions;
-                    if (_currentManagedVersions.TryGetValue(ga, out string? currentManaged))
+                    if (_currentManagedVersions.TryGetValue(ga, out string? currentManaged) &&
+                        !(_analysis?.IsMavenPom == true && sameArtifact.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase)))
                         sameArtifact.CurrentManagedVersion = currentManaged;
                     sameArtifact.BomVersion = managed;
                     sameArtifact.MetadataError = null;
@@ -660,7 +1020,8 @@ internal sealed class MainForm : Form
                 {
                     sameArtifact.MetadataError = ex.Message;
                     string ga = $"{sameArtifact.Group}:{sameArtifact.Artifact}";
-                    if (_currentManagedVersions.TryGetValue(ga, out string? currentManaged))
+                    if (_currentManagedVersions.TryGetValue(ga, out string? currentManaged) &&
+                        !(_analysis?.IsMavenPom == true && sameArtifact.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase)))
                         sameArtifact.CurrentManagedVersion = currentManaged;
                     sameArtifact.BomVersion = _managedVersions.TryGetValue(ga, out string? managed) ? managed : null;
                 }
@@ -673,6 +1034,278 @@ internal sealed class MainForm : Form
                 semaphore.Release();
             }
         }));
+    }
+
+    private async Task AnalyzeJavaCompatibilityAsync(IReadOnlyList<DependencyItem> dependencies, CancellationToken token)
+    {
+        if (!_javaCompatibilityCheckBox.Checked)
+            return;
+
+        int buildJdk = GetSelectedJavaVersion(_buildJdkComboBox);
+        int targetRuntime = GetSelectedJavaVersion(_targetRuntimeComboBox);
+        if (buildJdk < 8 || targetRuntime < 8)
+            throw new InvalidOperationException("Both Build JDK and Target Runtime must be selected before Java analysis can run.");
+
+        var requests = new List<(DependencyItem Dependency, string Version)>();
+        foreach (DependencyItem dependency in dependencies)
+        {
+            dependency.JavaCompatibilityAnalyzed = true;
+            dependency.JavaCompatibility = null;
+            dependency.JavaCompatibilityError = null;
+            dependency.JavaArtifactFoundOnline = false;
+
+            string? version = GetVersionForJavaAnalysis(dependency);
+            if (version is null)
+            {
+                dependency.JavaCompatibilityError = "A fixed, resolved artifact version is not available.";
+                continue;
+            }
+            requests.Add((dependency, version));
+        }
+
+        var groups = requests.GroupBy(item =>
+                $"{item.Dependency.Group}:{item.Dependency.Artifact}:{item.Version}",
+                StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        using var semaphore = new SemaphoreSlim(4, 4);
+        int completed = 0;
+
+        await Task.WhenAll(groups.Select(async group =>
+        {
+            await semaphore.WaitAsync(token);
+            try
+            {
+                (DependencyItem first, string version) = group.First();
+                string coordinate = $"{first.Group}:{first.Artifact}:{version}";
+                byte[] jar = await _maven.GetJarAsync(first.Group, first.Artifact, version, token);
+                JavaCompatibilityResult result = JavaBytecodeAnalyzer.Analyze(jar, buildJdk, targetRuntime);
+                foreach (var (dependency, _) in group)
+                {
+                    dependency.JavaArtifactFoundOnline = true;
+                    dependency.JavaCompatibility = result;
+                    dependency.JavaCompatibilityError = result.Error;
+                }
+
+                int current = Interlocked.Increment(ref completed);
+                SetStatusFromWorker($"Analyzing Java compatibility... {current}/{groups.Count}");
+                AppendLog("SUCCESS", result.HasClassFiles
+                    ? $"{coordinate}: minimum bytecode requirement Java {result.MinimumJavaVersion} (class file {result.MinimumClassFileVersion}); {result.ClassCount:N0} classes inspected."
+                    : $"{coordinate}: JAR contains no readable class files.");
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                foreach (var (dependency, _) in group)
+                {
+                    dependency.JavaArtifactFoundOnline = false;
+                    dependency.JavaCompatibilityError = ex.Message;
+                }
+                AppendLog("WARN", $"Could not analyze {group.Key}: {ex.Message}");
+            }
+            finally
+            {
+                semaphore.Release();
+            }
+        }));
+    }
+
+    private static string? GetVersionForJavaAnalysis(DependencyItem dependency)
+    {
+        if (dependency.HasPendingChange)
+            return IsFixedVersion(dependency.SelectedVersion) ? dependency.SelectedVersion : null;
+        if (!string.IsNullOrWhiteSpace(dependency.RequestedVersion))
+            return IsFixedVersion(dependency.RequestedVersion) ? dependency.RequestedVersion : null;
+        if (IsFixedVersion(dependency.CurrentManagedVersion))
+            return dependency.CurrentManagedVersion;
+        // BomVersion is a recommendation from the selected BOM, not necessarily the
+        // version currently resolved by the build. Do not download it as a substitute.
+        return null;
+    }
+
+    private static bool IsFixedVersion(string? version)
+    {
+        if (string.IsNullOrWhiteSpace(version))
+            return false;
+        string value = version.Trim();
+        if (value.Contains("${", StringComparison.Ordinal) || value.Contains(',') ||
+            value[0] == '[' || value[0] == '(' ||
+            value[^1] == ']' || value[^1] == ')' ||
+            value.Contains('*') || value.Contains('+') && value.EndsWith('+'))
+            return false;
+        if (value.Equals("latest", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("latest.release", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("latest.integration", StringComparison.OrdinalIgnoreCase) ||
+            value.Equals("release", StringComparison.OrdinalIgnoreCase) ||
+            value.EndsWith("-SNAPSHOT", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return Regex.IsMatch(value, @"^[A-Za-z0-9][A-Za-z0-9_.+!\-]*$");
+    }
+
+    private static void ClearJavaCompatibilityResults(IEnumerable<DependencyItem> dependencies)
+    {
+        foreach (DependencyItem dependency in dependencies)
+        {
+            dependency.JavaCompatibility = null;
+            dependency.JavaCompatibilityAnalyzed = false;
+            dependency.JavaCompatibilityError = null;
+            dependency.JavaArtifactFoundOnline = false;
+        }
+    }
+
+    private string GetCompatibilityStatus(DependencyItem dependency)
+    {
+        var issues = new List<string>();
+        if (IsSelectedVersionIncompatibleWithBom(dependency))
+            issues.Add("Incompatible with Spring version");
+
+        if (!_javaCompatibilityCheckBox.Checked)
+            return issues.Count == 0 ? "Not analyzed" : string.Join("; ", issues);
+        if (!dependency.JavaCompatibilityAnalyzed)
+            return issues.Count == 0 ? "Not analyzed" : string.Join("; ", issues);
+        if (dependency.JavaCompatibilityError is not null)
+        {
+            issues.Add("Java compatibility unknown");
+            return string.Join("; ", issues);
+        }
+        if (dependency.JavaCompatibility is not { HasClassFiles: true } result)
+        {
+            issues.Add("Java compatibility unknown");
+            return string.Join("; ", issues);
+        }
+
+        int buildJdk = GetSelectedJavaVersion(_buildJdkComboBox);
+        int targetRuntime = GetSelectedJavaVersion(_targetRuntimeComboBox);
+        if (result.BuildJdkRequiredVersion is int buildRequired && buildRequired > buildJdk)
+            issues.Add($"Incompatible with Build JDK {buildJdk} (requires Java {buildRequired})");
+
+        bool runtimeApplicable = IsApplicationRuntimeDependency(dependency);
+        if (runtimeApplicable && result.TargetRuntimeRequiredVersion is int runtimeRequired && runtimeRequired > targetRuntime)
+            issues.Add($"Incompatible with Target Runtime {targetRuntime} (requires Java {runtimeRequired})");
+
+        return issues.Count == 0 ? "OK" : string.Join("; ", issues);
+    }
+
+    private static bool IsSelectedVersionIncompatibleWithBom(DependencyItem dependency)
+    {
+        string version = dependency.HasPendingChange
+            ? dependency.SelectedVersion
+            : !string.IsNullOrWhiteSpace(dependency.RequestedVersion)
+                ? dependency.RequestedVersion
+                : dependency.CurrentManagedVersion ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(dependency.BomVersion))
+            return false;
+
+        Match selected = Regex.Match(version, @"^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$");
+        Match bom = Regex.Match(dependency.BomVersion, @"^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$");
+        return selected.Success && bom.Success &&
+               (selected.Groups["major"].Value != bom.Groups["major"].Value ||
+                selected.Groups["minor"].Value != bom.Groups["minor"].Value);
+    }
+
+    private static bool IsApplicationRuntimeDependency(DependencyItem dependency)
+    {
+        if (!dependency.IsRuntimeDependency || dependency.IsMavenPlugin)
+            return false;
+
+        string scope = dependency.Scope;
+        string configuration = dependency.Configuration;
+        if (scope.Contains("(test)", StringComparison.OrdinalIgnoreCase) ||
+            configuration.StartsWith("test", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Equals("compileOnly", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Equals("testCompileOnly", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Contains("annotationProcessor", StringComparison.OrdinalIgnoreCase) ||
+            configuration.Equals("classpath", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return true;
+    }
+
+    private string GetFoundOnlineDisplay(DependencyItem dependency)
+    {
+        if (!_javaCompatibilityCheckBox.Checked || !dependency.JavaCompatibilityAnalyzed)
+            return "N";
+        return dependency.JavaArtifactFoundOnline ? "Y" : "N";
+    }
+
+    private string GetCompatibleJavaDisplay(DependencyItem dependency)
+    {
+        if (!_javaCompatibilityCheckBox.Checked || !dependency.JavaCompatibilityAnalyzed)
+            return "Not analyzed";
+        if (dependency.JavaCompatibilityError is not null)
+            return "Unknown";
+        return dependency.JavaCompatibility?.CompatibleJavaDisplay ?? "Unknown";
+    }
+
+    private string GetCompatibilityTooltip(DependencyItem dependency)
+    {
+        var details = new List<string>();
+        if (IsSelectedVersionIncompatibleWithBom(dependency))
+            details.Add("The selected dependency version is on a different major.minor release line from the Spring Boot BOM. This is a compatibility warning, not a formal proof of failure.");
+        if (dependency.JavaCompatibilityError is not null)
+            details.Add(dependency.JavaCompatibilityError);
+        if (dependency.JavaCompatibility is { } result)
+        {
+            if (result.BuildJdkRequiredVersion is int buildRequired)
+                details.Add($"Build JDK requires Java {buildRequired} or newer.");
+            if (IsApplicationRuntimeDependency(dependency) && result.TargetRuntimeRequiredVersion is int runtimeRequired)
+                details.Add($"Target Runtime requires Java {runtimeRequired} or newer.");
+            details.Add($"Inspected {result.ClassCount:N0} class files.");
+        }
+        if (!_javaCompatibilityCheckBox.Checked)
+            details.Add("Java compatibility analysis is disabled. No JAR files are downloaded.");
+        return string.Join(Environment.NewLine, details);
+    }
+
+    private string GetCompatibleJavaTooltip(DependencyItem dependency)
+    {
+        if (!_javaCompatibilityCheckBox.Checked || !dependency.JavaCompatibilityAnalyzed)
+            return "Not analyzed. Enable Analyze Java compatibility to inspect JAR bytecode.";
+        if (dependency.JavaCompatibilityError is not null)
+            return dependency.JavaCompatibilityError;
+        if (dependency.JavaCompatibility is { } result)
+            return result.HasClassFiles
+                ? $"Highest base class-file version found: {result.MinimumClassFileVersion}. Multi-Release JAR overlays are evaluated separately for the selected Build JDK and Target Runtime."
+                : "The downloaded artifact contains no readable .class files.";
+        return "No Java compatibility result is available.";
+    }
+
+    private void UpdateJavaCompatibilitySummary(string? baseStatus = null)
+    {
+        if (_analysis is null)
+            return;
+
+        if (baseStatus is null)
+        {
+            int managedCount = _displayDependencies.Count(dependency => dependency.BomVersion is not null);
+            int unknownCount = _displayDependencies.Count(dependency => dependency.IsUnverified);
+            int hiddenCount = _displayDependencies.Count(dependency => dependency.Scope == "Hidden");
+            baseStatus = _analysis.IsMavenPom
+                ? $"{_analysis.Dependencies.Count(item => !item.IsMavenPlugin)} dependencies | {_analysis.Dependencies.Count(item => item.IsMavenPlugin)} plugins | {hiddenCount} hidden | {managedCount} BOM-managed | {unknownCount} unverified"
+                : $"{_analysis.Dependencies.Count} explicit | {hiddenCount} hidden | {managedCount} BOM-managed | {unknownCount} unverified";
+        }
+
+        if (!_javaCompatibilityCheckBox.Checked)
+        {
+            _statusLabel.Text = baseStatus;
+            return;
+        }
+
+        int javaIncompatible = _displayDependencies.Count(dependency =>
+        {
+            string status = GetCompatibilityStatus(dependency);
+            return status.Contains("Incompatible with Build JDK", StringComparison.Ordinal) ||
+                   status.Contains("Incompatible with Target Runtime", StringComparison.Ordinal);
+        });
+        int unknown = _displayDependencies.Count(dependency => GetCompatibleJavaDisplay(dependency) == "Unknown");
+        int buildJdk = GetSelectedJavaVersion(_buildJdkComboBox);
+        int targetRuntime = GetSelectedJavaVersion(_targetRuntimeComboBox);
+        string suffix = $"Java: {javaIncompatible} incompatible, {unknown} unknown";
+        if (buildJdk > 0 && targetRuntime > 0 && buildJdk < targetRuntime)
+            suffix += $" | Build JDK {buildJdk} is older than Target Runtime {targetRuntime}";
+        _statusLabel.Text = baseStatus + " | " + suffix;
     }
 
     private void RenderDependencies()
@@ -693,7 +1326,10 @@ internal sealed class MainForm : Form
                 dependency.DisplayScope,
                 currentVersion,
                 requested,
-                bomVersion);
+                bomVersion,
+                GetCompatibilityStatus(dependency),
+                GetCompatibleJavaDisplay(dependency),
+                GetFoundOnlineDisplay(dependency));
 
             List<VersionOption> options = CreateVersionOptions(dependency);
             var cell = (DataGridViewComboBoxCell)_dependenciesGrid.Rows[rowIndex].Cells["SelectVersion"];
@@ -703,6 +1339,14 @@ internal sealed class MainForm : Form
             cell.FlatStyle = FlatStyle.Flat;
             cell.DisplayStyle = DataGridViewComboBoxDisplayStyle.DropDownButton;
             _dependenciesGrid.Rows[rowIndex].Cells["OriginalLine"].Value = dependency.OriginalLine;
+            _dependenciesGrid.Rows[rowIndex].Cells["CompatibilityStatus"].ToolTipText = GetCompatibilityTooltip(dependency);
+            _dependenciesGrid.Rows[rowIndex].Cells["CompatibleJava"].ToolTipText = GetCompatibleJavaTooltip(dependency);
+            _dependenciesGrid.Rows[rowIndex].Cells["FoundOnline"].ToolTipText = dependency.JavaArtifactFoundOnline
+                ? "The JAR was downloaded successfully from Maven Central."
+                : "The JAR was not found or could not be downloaded; Java bytecode requirements are unknown.";
+            _dependenciesGrid.Rows[rowIndex].Cells["FoundOnline"].ToolTipText = dependency.JavaArtifactFoundOnline
+                ? "The JAR was downloaded successfully from Maven Central."
+                : "The JAR was not found or could not be downloaded; Java bytecode requirements are unknown.";
             _dependenciesGrid.Rows[rowIndex].Tag = dependency;
 
             string pendingKey = GetPendingKey(dependency);
@@ -746,7 +1390,9 @@ internal sealed class MainForm : Form
     {
         var candidates = new List<string>();
         string? managed = dependency.BomVersion;
-        string? current = dependency.RequestedVersion;
+        string? current = !string.IsNullOrWhiteSpace(dependency.RequestedVersion)
+            ? dependency.RequestedVersion
+            : dependency.CurrentManagedVersion;
 
         if (!string.IsNullOrWhiteSpace(managed))
         {
@@ -792,7 +1438,9 @@ internal sealed class MainForm : Form
         {
             try
             {
-                string declaration = BuildPendingGradleLine(dependency, dependency.SelectedVersion);
+                string declaration = _analysis?.IsMavenPom == true
+                    ? BuildPendingPomBlock(dependency, dependency.SelectedVersion)
+                    : BuildPendingGradleLine(dependency, dependency.SelectedVersion);
                 result.Add(new PendingChange(
                     dependency,
                     dependency.SelectedVersion,
@@ -801,7 +1449,7 @@ internal sealed class MainForm : Form
             }
             catch (Exception ex)
             {
-                AppendLog("ERROR", $"Could not prepare a Gradle line for {dependency.Group}:{dependency.Artifact}: {ex.Message}");
+                AppendLog("ERROR", $"Could not prepare a declaration for {dependency.Group}:{dependency.Artifact}: {ex.Message}");
             }
         }
         return result;
@@ -841,6 +1489,11 @@ internal sealed class MainForm : Form
         List<PendingChange> pending = GetPendingChanges();
         if (pending.Count == 0)
             return;
+        if (_analysis.IsMavenPom)
+        {
+            await ApplyPomPendingChangesAsync(pending);
+            return;
+        }
 
         _fileUpdateInProgress = true;
         SetBusy(true, "Updating build.gradle...");
@@ -885,7 +1538,7 @@ internal sealed class MainForm : Form
 
             if (hiddenChanges.Count > 0)
             {
-                GradleFileAnalysis latest = BuildGradleParser.Parse(path, source);
+                BuildFileAnalysis latest = BuildGradleParser.Parse(path, source);
                 foreach (PendingChange change in hiddenChanges)
                 {
                     DependencyItem dependency = change.Dependency;
@@ -928,6 +1581,7 @@ internal sealed class MainForm : Form
                 {
                     dependency.Scope = "Explicit";
                     dependency.Configuration = "implementation";
+                    dependency.IsRuntimeDependency = true;
                     if (!_analysis.Dependencies.Contains(dependency))
                         _analysis.Dependencies.Add(dependency);
                 }
@@ -936,9 +1590,10 @@ internal sealed class MainForm : Form
                 AppendLog("SUCCESS", $"Applied {dependency.Group}:{dependency.Artifact}:{change.Version} to build.gradle.");
             }
 
-            RenderPendingChanges();
-            int hiddenCount = _displayDependencies.Count(item => item.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase));
-            _statusLabel.Text = $"{_analysis.Dependencies.Count} explicit | {hiddenCount} hidden | {_displayDependencies.Count(item => item.BomVersion is not null)} BOM-managed";
+            if (_javaCompatibilityCheckBox.Checked)
+                await AnalyzeJavaCompatibilityAsync(_displayDependencies, CancellationToken.None);
+            RenderDependencies();
+            UpdateJavaCompatibilitySummary();
             AppendLog("SUCCESS", $"Applied {pending.Count} pending change(s) to build.gradle.");
         }
         catch (Exception ex)
@@ -972,6 +1627,14 @@ internal sealed class MainForm : Form
             row.Cells["Version"].Value = dependency.CurrentVersion;
             row.Cells["Requested"].Value = dependency.RequestedVersion;
             row.Cells["OriginalLine"].Value = dependency.OriginalLine;
+            row.Cells["CompatibilityStatus"].Value = GetCompatibilityStatus(dependency);
+            row.Cells["CompatibleJava"].Value = GetCompatibleJavaDisplay(dependency);
+            row.Cells["FoundOnline"].Value = GetFoundOnlineDisplay(dependency);
+            row.Cells["CompatibilityStatus"].ToolTipText = GetCompatibilityTooltip(dependency);
+            row.Cells["CompatibleJava"].ToolTipText = GetCompatibleJavaTooltip(dependency);
+            row.Cells["FoundOnline"].ToolTipText = dependency.JavaArtifactFoundOnline
+                ? "The JAR was downloaded successfully from Maven Central."
+                : "The JAR was not found or could not be downloaded; Java bytecode requirements are unknown.";
             row.Cells["Scope"].ToolTipText = dependency.Scope == "Hidden" ? "Transitive path: " + dependency.ResolutionPath : "";
 
             string versionSource = dependency.Scope == "Hidden" ? "Resolved current version" : "Explicitly requested version";
@@ -1025,12 +1688,14 @@ internal sealed class MainForm : Form
     {
         if (!string.IsNullOrWhiteSpace(dependency.RequestedVersion) && options.Any(option => option.Version == dependency.RequestedVersion))
             return dependency.RequestedVersion;
+        if (!string.IsNullOrWhiteSpace(dependency.CurrentManagedVersion) && options.Any(option => option.Version == dependency.CurrentManagedVersion))
+            return dependency.CurrentManagedVersion;
         if (!string.IsNullOrWhiteSpace(dependency.BomVersion) && options.Any(option => option.Version == dependency.BomVersion))
             return dependency.BomVersion;
         return options.FirstOrDefault()?.Version ?? "";
     }
 
-    private void DependenciesGrid_CellValueChanged(object? sender, DataGridViewCellEventArgs e)
+    private async void DependenciesGrid_CellValueChanged(object? sender, DataGridViewCellEventArgs e)
     {
         if (_renderingGrid || e.RowIndex < 0 || e.ColumnIndex < 0 || _dependenciesGrid.Columns[e.ColumnIndex].Name != "SelectVersion")
             return;
@@ -1049,14 +1714,28 @@ internal sealed class MainForm : Form
         else
             _pendingSelections.Remove(pendingKey);
 
-        AppendLog("CHOICE", $"Selected {selected} for {key}. build.gradle was not changed.");
+        AppendLog("CHOICE", $"Selected {selected} for {key}. The build file was not changed.");
         RenderPendingChanges();
+        if (_javaCompatibilityCheckBox.Checked)
+            await RunJavaCompatibilityFromUiAsync($"Checking Java compatibility for {key}...");
     }
 
     private void DependenciesGrid_CellFormatting(object? sender, DataGridViewCellFormattingEventArgs e)
     {
-        if (e.RowIndex < 0 || _dependenciesGrid.Rows[e.RowIndex].Tag is not DependencyItem dependency)
+        if (e.RowIndex < 0 || e.ColumnIndex < 0 || _dependenciesGrid.Rows[e.RowIndex].Tag is not DependencyItem dependency)
             return;
+        string columnName = _dependenciesGrid.Columns[e.ColumnIndex].Name;
+        if (columnName == "CompatibilityStatus")
+        {
+            string status = GetCompatibilityStatus(dependency);
+            if (status.Contains("Incompatible", StringComparison.OrdinalIgnoreCase))
+                e.CellStyle.ForeColor = Color.Firebrick;
+            else if (status is "Not analyzed" or "Java compatibility unknown" || status.Contains("pending", StringComparison.OrdinalIgnoreCase))
+                e.CellStyle.ForeColor = Color.DarkGoldenrod;
+            else
+                e.CellStyle.ForeColor = Color.DarkGreen;
+            return;
+        }
         if (dependency.IsUnverified)
             e.CellStyle.ForeColor = Color.DarkGoldenrod;
     }
@@ -1072,6 +1751,7 @@ internal sealed class MainForm : Form
         {
             AppendLog("INFO", "Clearing the local Maven metadata/BOM cache...");
             await _cache.ClearAsync(_operationCts.Token);
+            _loadedBootArtifact = null;
             AppendLog("SUCCESS", "Local HTTP cache cleared.");
             if (_analysis is not null)
             {
@@ -1079,6 +1759,7 @@ internal sealed class MainForm : Form
                 _currentBomLoaded = false;
             }
             await LoadSpringBootVersionsAsync();
+            await LoadJavaVersionsAsync();
             if (_analysis is not null)
                 await LoadBomAndRefreshDependenciesAsync(_operationCts.Token);
         }
@@ -1091,6 +1772,211 @@ internal sealed class MainForm : Form
             AppendLog("ERROR", ex.ToString());
         }
         finally { SetBusy(false); }
+    }
+
+
+    private static bool IsPomPath(string? path) =>
+        Path.GetFileName((path ?? string.Empty).Trim().Trim('"')).Equals("pom.xml", StringComparison.OrdinalIgnoreCase);
+
+    private void UpdateBuildModeUi()
+    {
+        _hiddenDependenciesCheckBox.Enabled = !_busy;
+        _javaCompatibilityCheckBox.Enabled = !_busy && _analysis is not null;
+        _buildJdkComboBox.Enabled = !_busy && _buildJdkComboBox.Items.Count > 0;
+        _targetRuntimeComboBox.Enabled = !_busy && _targetRuntimeComboBox.Items.Count > 0;
+        if (_analysis is null)
+            _bootLabel.Text = IsPomPath(_filePathTextBox.Text) ? "Maven POM mode" : "Waiting for build file analysis";
+    }
+
+    private static string BuildPendingPomBlock(DependencyItem dependency, string version)
+    {
+        string tag = dependency.IsMavenPlugin ? "plugin" : "dependency";
+        string group = dependency.Group;
+        string artifact = dependency.Artifact;
+        return $"\t\t<{tag}>\r\n" +
+               $"\t\t\t<groupId>{System.Security.SecurityElement.Escape(group)}</groupId>\r\n" +
+               $"\t\t\t<artifactId>{System.Security.SecurityElement.Escape(artifact)}</artifactId>\r\n" +
+               $"\t\t\t<version>{System.Security.SecurityElement.Escape(version)}</version>\r\n" +
+               $"\t\t</{tag}>";
+    }
+
+    private async Task ApplyPomPendingChangesAsync(IReadOnlyList<PendingChange> pending)
+    {
+        if (_analysis is null) return;
+        _fileUpdateInProgress = true;
+        SetBusy(true, "Updating pom.xml...");
+        string path = _analysis.FilePath;
+        try
+        {
+            if (!File.Exists(path))
+                throw new FileNotFoundException("The selected pom.xml no longer exists.", path);
+
+            string source = await File.ReadAllTextAsync(path);
+            var settings = new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Prohibit, XmlResolver = null };
+            using var sr = new StringReader(source);
+            using var xr = System.Xml.XmlReader.Create(sr, settings);
+            System.Xml.Linq.XDocument document = System.Xml.Linq.XDocument.Load(xr, System.Xml.Linq.LoadOptions.PreserveWhitespace);
+            System.Xml.Linq.XElement project = document.Root ?? throw new InvalidDataException("pom.xml has no project root element.");
+            string newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+            XNamespace ns = project.Name.Namespace;
+            var updatedElements = new Dictionary<DependencyItem, System.Xml.Linq.XElement>();
+
+            // Existing dependencies and plugins are updated in place. Hidden artifacts are
+            // new direct project dependencies and are inserted as complete <dependency> blocks.
+            foreach (PendingChange change in pending.Where(item => !item.Dependency.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase)))
+            {
+                DependencyItem dependency = change.Dependency;
+                System.Xml.Linq.XElement? container = dependency.IsMavenPlugin
+                    ? project.Elements().FirstOrDefault(e => e.Name.LocalName == "build")?.Elements().FirstOrDefault(e => e.Name.LocalName == "plugins")
+                    : project.Elements().FirstOrDefault(e => e.Name.LocalName == "dependencies");
+                IEnumerable<System.Xml.Linq.XElement> candidates = container?.Elements().Where(e =>
+                    e.Name.LocalName == (dependency.IsMavenPlugin ? "plugin" : "dependency") &&
+                    (e.Elements().FirstOrDefault(x => x.Name.LocalName == "groupId")?.Value.Trim() ?? (dependency.IsMavenPlugin ? "org.apache.maven.plugins" : "")) == dependency.Group &&
+                    (e.Elements().FirstOrDefault(x => x.Name.LocalName == "artifactId")?.Value.Trim() ?? "") == dependency.Artifact)
+                    ?? Enumerable.Empty<System.Xml.Linq.XElement>();
+                List<System.Xml.Linq.XElement> matches = candidates.ToList();
+                System.Xml.Linq.XElement? element = matches.FirstOrDefault(e =>
+                    e.ToString(System.Xml.Linq.SaveOptions.DisableFormatting) == dependency.OriginalLine);
+                if (element is null)
+                    throw new InvalidOperationException($"Could not find {dependency.Group}:{dependency.Artifact} in the current pom.xml. Re-run analysis.");
+
+                System.Xml.Linq.XElement? versionElement = element.Elements().FirstOrDefault(e => e.Name.LocalName == "version");
+                if (versionElement is not null)
+                    versionElement.Value = change.Version;
+                else
+                {
+                    System.Xml.Linq.XElement? artifactElement = element.Elements().FirstOrDefault(e => e.Name.LocalName == "artifactId");
+                    if (artifactElement is null) throw new InvalidOperationException("The Maven entry has no artifactId.");
+                    artifactElement.AddAfterSelf(new System.Xml.Linq.XText(newline + "\t\t\t"), new System.Xml.Linq.XElement(ns + "version", change.Version));
+                }
+                updatedElements[dependency] = element;
+            }
+
+            List<PendingChange> hiddenChanges = pending
+                .Where(item => item.Dependency.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (hiddenChanges.Count > 0)
+            {
+                System.Xml.Linq.XElement? dependencies = project.Elements().FirstOrDefault(e => e.Name.LocalName == "dependencies");
+                if (dependencies is null)
+                {
+                    dependencies = new System.Xml.Linq.XElement(ns + "dependencies");
+                    InsertProjectDependenciesSection(project, dependencies, newline);
+                }
+
+                foreach (PendingChange change in hiddenChanges)
+                {
+                    DependencyItem dependency = change.Dependency;
+                    bool alreadyDeclared = dependencies.Elements().Any(element =>
+                        element.Name.LocalName == "dependency" &&
+                        (element.Elements().FirstOrDefault(x => x.Name.LocalName == "groupId")?.Value.Trim() ?? "") == dependency.Group &&
+                        (element.Elements().FirstOrDefault(x => x.Name.LocalName == "artifactId")?.Value.Trim() ?? "") == dependency.Artifact);
+                    if (alreadyDeclared)
+                        throw new InvalidOperationException($"{dependency.Group}:{dependency.Artifact} is already declared in pom.xml. Re-run the analysis to refresh the dependency list.");
+
+                    System.Xml.Linq.XElement newDependency = CreatePomDependencyElement(dependency, change.Version, ns, newline);
+                    AppendPomDependencyElement(dependencies, newDependency, newline);
+                    updatedElements[dependency] = newDependency;
+                }
+            }
+
+            if (document.Declaration is not null)
+                document.Declaration.Encoding = "utf-8";
+            string updatedSource = document.ToString(System.Xml.Linq.SaveOptions.DisableFormatting);
+            if (document.Declaration is not null && !updatedSource.StartsWith("<?xml", StringComparison.Ordinal))
+                updatedSource = document.Declaration + newline + updatedSource;
+            await File.WriteAllTextAsync(path, updatedSource, new System.Text.UTF8Encoding(false));
+
+            foreach (PendingChange change in pending)
+            {
+                DependencyItem item = change.Dependency;
+                bool wasHidden = item.Scope.Equals("Hidden", StringComparison.OrdinalIgnoreCase);
+                item.RequestedVersion = change.Version;
+                item.SelectedVersion = change.Version;
+                item.CurrentManagedVersion = null;
+                item.HasPendingChange = false;
+                item.OriginalLine = updatedElements[item].ToString(System.Xml.Linq.SaveOptions.DisableFormatting);
+                if (wasHidden)
+                {
+                    item.Scope = "Explicit";
+                    item.Configuration = "Maven dependency";
+                    item.IsRuntimeDependency = true;
+                    item.OriginalLineNumber = 0;
+                    if (!_analysis.Dependencies.Contains(item))
+                        _analysis.Dependencies.Add(item);
+                }
+                _pendingSelections.Remove(change.PendingKey);
+                UpdateDependencyGridRow(item);
+                AppendLog("SUCCESS", wasHidden
+                    ? $"Added Maven dependency {item.Group}:{item.Artifact}:{change.Version} to pom.xml."
+                    : $"Updated Maven {(item.IsMavenPlugin ? "plugin" : "dependency")} {item.Group}:{item.Artifact}:{change.Version}.");
+            }
+
+            if (_javaCompatibilityCheckBox.Checked)
+                await AnalyzeJavaCompatibilityAsync(_displayDependencies, CancellationToken.None);
+            RenderDependencies();
+            UpdateJavaCompatibilitySummary();
+            AppendLog("SUCCESS", $"Applied {pending.Count} change(s) to pom.xml.");
+        }
+        catch (Exception ex)
+        {
+            AppendLog("ERROR", $"Could not update pom.xml: {ex.Message}");
+            MessageBox.Show(this, ex.Message, "Automatic update failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        finally
+        {
+            _fileUpdateInProgress = false;
+            SetBusy(false);
+        }
+    }
+
+    private static System.Xml.Linq.XElement CreatePomDependencyElement(
+        DependencyItem dependency,
+        string version,
+        XNamespace ns,
+        string newline)
+    {
+        return new System.Xml.Linq.XElement(ns + "dependency",
+            new System.Xml.Linq.XText(newline + "\t\t\t"),
+            new System.Xml.Linq.XElement(ns + "groupId", dependency.Group),
+            new System.Xml.Linq.XText(newline + "\t\t\t"),
+            new System.Xml.Linq.XElement(ns + "artifactId", dependency.Artifact),
+            new System.Xml.Linq.XText(newline + "\t\t\t"),
+            new System.Xml.Linq.XElement(ns + "version", version),
+            new System.Xml.Linq.XText(newline + "\t\t"));
+    }
+
+    private static void AppendPomDependencyElement(System.Xml.Linq.XElement dependencies, System.Xml.Linq.XElement dependency, string newline)
+    {
+        if (dependencies.LastNode is System.Xml.Linq.XText trailingWhitespace && string.IsNullOrWhiteSpace(trailingWhitespace.Value))
+        {
+            trailingWhitespace.AddBeforeSelf(new System.Xml.Linq.XText(newline + "\t\t"), dependency);
+        }
+        else
+        {
+            dependencies.Add(new System.Xml.Linq.XText(newline + "\t\t"), dependency, new System.Xml.Linq.XText(newline + "\t"));
+        }
+    }
+
+    private static void InsertProjectDependenciesSection(System.Xml.Linq.XElement project, System.Xml.Linq.XElement dependencies, string newline)
+    {
+        string[] laterSections = ["repositories", "pluginRepositories", "build", "reporting", "profiles"];
+        System.Xml.Linq.XElement? anchor = project.Elements().FirstOrDefault(element => laterSections.Contains(element.Name.LocalName, StringComparer.Ordinal));
+        if (anchor is not null)
+        {
+            if (anchor.PreviousNode is System.Xml.Linq.XText leadingWhitespace && string.IsNullOrWhiteSpace(leadingWhitespace.Value))
+                leadingWhitespace.AddBeforeSelf(new System.Xml.Linq.XText(newline + "\t"), dependencies);
+            else
+                anchor.AddBeforeSelf(new System.Xml.Linq.XText(newline + "\t"), dependencies, new System.Xml.Linq.XText(newline + "\t"));
+        }
+        else if (project.LastNode is System.Xml.Linq.XText trailingWhitespace && string.IsNullOrWhiteSpace(trailingWhitespace.Value))
+        {
+            trailingWhitespace.AddBeforeSelf(new System.Xml.Linq.XText(newline + "\t"), dependencies);
+        }
+        else
+        {
+            project.Add(new System.Xml.Linq.XText(newline + "\t"), dependencies, new System.Xml.Linq.XText(newline));
+        }
     }
 
     private void InvalidateAnalysisIfFileChanged()
@@ -1135,6 +2021,9 @@ internal sealed class MainForm : Form
         _refreshButton.Enabled = !busy;
         _springBootComboBox.Enabled = !busy && _springBootComboBox.Items.Count > 0;
         _hiddenDependenciesCheckBox.Enabled = !busy;
+        _javaCompatibilityCheckBox.Enabled = !busy && _analysis is not null;
+        _buildJdkComboBox.Enabled = !busy && _buildJdkComboBox.Items.Count > 0;
+        _targetRuntimeComboBox.Enabled = !busy && _targetRuntimeComboBox.Items.Count > 0;
         _filePathTextBox.Enabled = !busy;
         _dependenciesGrid.Enabled = !busy;
         _pendingChangesTextBox.Enabled = !busy;
@@ -1196,6 +2085,7 @@ internal sealed class MainForm : Form
             _operationCts?.Cancel();
             _operationCts?.Dispose();
             _maven.Dispose();
+            _javaReleaseCatalog.Dispose();
         }
         base.Dispose(disposing);
     }

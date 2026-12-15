@@ -65,6 +65,46 @@ internal sealed class HttpCache
         finally { _gate.Release(); }
     }
 
+    public async Task<byte[]?> GetBytesAsync(string key, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            using SqliteConnection connection = OpenConnection();
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = "SELECT Content FROM HttpCache WHERE CacheKey = $key AND ExpiresUtc > $now";
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.AddWithValue("$now", DateTime.UtcNow.ToString("O"));
+            object? value = await command.ExecuteScalarAsync(cancellationToken);
+            return value as byte[];
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task SetBytesAsync(string key, byte[] content, TimeSpan lifetime, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            using SqliteConnection connection = OpenConnection();
+            using SqliteCommand command = connection.CreateCommand();
+            command.CommandText = """
+                INSERT INTO HttpCache(CacheKey, Content, RetrievedUtc, ExpiresUtc)
+                VALUES($key, $content, $retrieved, $expires)
+                ON CONFLICT(CacheKey) DO UPDATE SET
+                    Content = excluded.Content,
+                    RetrievedUtc = excluded.RetrievedUtc,
+                    ExpiresUtc = excluded.ExpiresUtc;
+                """;
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.Add("$content", SqliteType.Blob).Value = content;
+            command.Parameters.AddWithValue("$retrieved", DateTime.UtcNow.ToString("O"));
+            command.Parameters.AddWithValue("$expires", DateTime.UtcNow.Add(lifetime).ToString("O"));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        finally { _gate.Release(); }
+    }
+
     public async Task ClearAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);

@@ -6,7 +6,7 @@ namespace HiddenDependencyManager.Services;
 
 /// <summary>
 /// Builds a best-effort transitive dependency graph from Maven POM metadata.
-/// It deliberately does not execute Gradle or evaluate build scripts.
+/// It deliberately does not execute Maven, Gradle, Java, or project build logic.
 /// </summary>
 internal sealed class HiddenDependencyResolver
 {
@@ -28,7 +28,8 @@ internal sealed class HiddenDependencyResolver
         IReadOnlyList<DependencyItem> explicitDependencies,
         IReadOnlyDictionary<string, string> currentManagedVersions,
         IReadOnlyDictionary<string, string> selectedBomVersions,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool useMavenConflictResolution = false)
     {
         _modelCache.Clear();
         _loadingModels.Clear();
@@ -45,7 +46,7 @@ internal sealed class HiddenDependencyResolver
         foreach (DependencyItem dependency in explicitDependencies)
         {
             string ga = GetGa(dependency.Group, dependency.Artifact);
-            string version = GetCurrentVersion(dependency, currentManagedVersions);
+            string version = GetCurrentVersion(dependency, currentManagedVersions, useMavenConflictResolution);
             if (!IsUsableVersion(version))
             {
                 _log?.Invoke("WARN", $"Cannot inspect transitives of {ga}: no fixed current version could be resolved.");
@@ -56,10 +57,14 @@ internal sealed class HiddenDependencyResolver
             {
                 rootVersions[ga] = (dependency.Group, dependency.Artifact, version);
             }
-            else if (MavenVersionComparer.Compare(version, existingRoot.Version) > 0)
+            else if (!useMavenConflictResolution && MavenVersionComparer.Compare(version, existingRoot.Version) > 0)
             {
                 _log?.Invoke("INFO", $"Multiple explicit declarations for {ga}: traversal uses {version} instead of {existingRoot.Version}.");
                 rootVersions[ga] = (dependency.Group, dependency.Artifact, version);
+            }
+            else if (useMavenConflictResolution && !version.Equals(existingRoot.Version, StringComparison.OrdinalIgnoreCase))
+            {
+                _log?.Invoke("WARN", $"Duplicate direct Maven dependency {ga} declares both {existingRoot.Version} and {version}; the first declaration is used for hidden dependency traversal.");
             }
         }
 
@@ -71,7 +76,10 @@ internal sealed class HiddenDependencyResolver
                 root.Value.Version,
                 1,
                 root.Key,
-                new HashSet<string>(StringComparer.OrdinalIgnoreCase)));
+                new HashSet<string>(explicitDependencies
+                    .FirstOrDefault(item => GetGa(item.Group, item.Artifact).Equals(root.Key, StringComparison.OrdinalIgnoreCase))?.MavenExclusions
+                    ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase),
+                explicitDependencies.Any(item => GetGa(item.Group, item.Artifact).Equals(root.Key, StringComparison.OrdinalIgnoreCase) && item.IsRuntimeDependency)));
         }
 
         int processed = 0;
@@ -80,10 +88,21 @@ internal sealed class HiddenDependencyResolver
             cancellationToken.ThrowIfCancellationRequested();
             TraversalNode node = queue.Dequeue();
             string nodeGa = GetGa(node.Group, node.Artifact);
-            if (!explicitKeys.Contains(nodeGa) && discovered.TryGetValue(nodeGa, out ResolvedNode? selectedNode) &&
-                !selectedNode.Version.Equals(node.Version, StringComparison.OrdinalIgnoreCase) &&
-                MavenVersionComparer.Compare(node.Version, selectedNode.Version) < 0)
-                continue;
+            if (!explicitKeys.Contains(nodeGa) && discovered.TryGetValue(nodeGa, out ResolvedNode? selectedNode))
+            {
+                if (useMavenConflictResolution)
+                {
+                    // Maven uses the nearest definition; at the same depth, the first encountered wins.
+                    if (node.Depth > selectedNode.Depth ||
+                        (node.Depth == selectedNode.Depth && !selectedNode.Version.Equals(node.Version, StringComparison.OrdinalIgnoreCase)))
+                        continue;
+                }
+                else if (!selectedNode.Version.Equals(node.Version, StringComparison.OrdinalIgnoreCase) &&
+                         MavenVersionComparer.Compare(node.Version, selectedNode.Version) < 0)
+                {
+                    continue;
+                }
+            }
 
             string coordinate = GetCoordinate(node.Group, node.Artifact, node.Version);
             if (node.Depth > MaximumDepth)
@@ -93,7 +112,9 @@ internal sealed class HiddenDependencyResolver
             }
 
             string exclusionsKey = string.Join(",", node.Exclusions.OrderBy(value => value, StringComparer.OrdinalIgnoreCase));
-            string traversalKey = coordinate + "|" + exclusionsKey;
+            // Runtime and test-only paths must be traversed independently so the
+            // runtime flag also reaches dependencies several levels down the graph.
+            string traversalKey = coordinate + "|" + exclusionsKey + "|" + (node.IsRuntimeDependency ? "runtime" : "nonruntime");
             if (visitedPaths.TryGetValue(traversalKey, out int previousDepth) && previousDepth <= node.Depth)
                 continue;
             visitedPaths[traversalKey] = node.Depth;
@@ -131,24 +152,51 @@ internal sealed class HiddenDependencyResolver
                 if (dependency.Optional || IsNonTransitiveScope(dependency.Scope))
                     continue;
 
-                string resolvedVersion = ResolveVersion(dependency, currentManagedVersions);
+                string resolvedVersion = ResolveVersion(dependency, currentManagedVersions, useMavenConflictResolution);
                 if (!IsUsableVersion(resolvedVersion))
                 {
-                    _log?.Invoke("WARN", $"Skipped {ga} declared by {coordinate}: no fixed version was found in its POM or the original Spring Boot BOM.");
+                    _log?.Invoke("WARN", $"Skipped {ga} declared by {coordinate}: no fixed version was found in dependencyManagement or the dependency POM.");
                     continue;
                 }
 
                 if (explicitKeys.Contains(ga))
                 {
-                    // The direct declaration is already represented as Explicit and is also
-                    // traversed from the root queue at the version requested by build.gradle.
+                    // The direct declaration is already represented in the main table and is
+                    // traversed separately from the root queue at its declared/managed version.
                     continue;
                 }
 
-                if (!discovered.TryGetValue(ga, out ResolvedNode? existing))
+                if (!discovered.TryGetValue(ga, out ResolvedNode? existing) || existing is null)
                 {
-                    existing = new ResolvedNode(dependency.Group, dependency.Artifact, resolvedVersion, node.Path + " -> " + ga);
-                    discovered.Add(ga, existing);
+                    existing = new ResolvedNode(dependency.Group, dependency.Artifact, resolvedVersion,
+                        node.Path + " -> " + ga, node.Depth + 1, node.IsRuntimeDependency);
+                    discovered[ga] = existing;
+                }
+                else if (node.IsRuntimeDependency && !existing.IsRuntimeDependency)
+                {
+                    // Prefer a runtime-path version over a version seen only from test roots.
+                    existing.IsRuntimeDependency = true;
+                    existing.Version = resolvedVersion;
+                    existing.Path = node.Path + " -> " + ga;
+                    existing.Depth = node.Depth + 1;
+                }
+
+                if (useMavenConflictResolution)
+                {
+                    int candidateDepth = node.Depth + 1;
+                    if (candidateDepth < existing.Depth)
+                    {
+                        string previousVersion = existing.Version;
+                        existing.Version = resolvedVersion;
+                        existing.Path = node.Path + " -> " + ga;
+                        existing.Depth = candidateDepth;
+                        if (!resolvedVersion.Equals(previousVersion, StringComparison.OrdinalIgnoreCase))
+                            _log?.Invoke("INFO", $"Maven nearest-definition conflict for {ga}: selected nearer version {resolvedVersion} over {previousVersion}.");
+                    }
+                    else if (candidateDepth == existing.Depth && !resolvedVersion.Equals(existing.Version, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _log?.Invoke("INFO", $"Maven equal-depth conflict for {ga}: keeping first encountered version {existing.Version} over {resolvedVersion}.");
+                    }
                 }
                 else if (MavenVersionComparer.Compare(resolvedVersion, existing.Version) > 0)
                 {
@@ -157,6 +205,7 @@ internal sealed class HiddenDependencyResolver
                     string previousVersion = existing.Version;
                     existing.Version = resolvedVersion;
                     existing.Path = node.Path + " -> " + ga;
+                    existing.Depth = node.Depth + 1;
                     _log?.Invoke("INFO", $"Version conflict for {ga}: selected {resolvedVersion} over {previousVersion}.");
                 }
 
@@ -172,7 +221,8 @@ internal sealed class HiddenDependencyResolver
                         resolvedVersion,
                         node.Depth + 1,
                         node.Path + " -> " + ga,
-                        nextExclusions));
+                        nextExclusions,
+                        node.IsRuntimeDependency));
                 }
             }
 
@@ -195,7 +245,8 @@ internal sealed class HiddenDependencyResolver
                 BomVersion = selectedBomVersions.TryGetValue(ga, out string? bomVersion) ? bomVersion : null,
                 OriginalLine = "",
                 Scope = "Hidden",
-                ResolutionPath = node.Path
+                ResolutionPath = node.Path,
+                IsRuntimeDependency = node.IsRuntimeDependency
             });
         }
 
@@ -203,24 +254,50 @@ internal sealed class HiddenDependencyResolver
         return result;
     }
 
-    private string GetCurrentVersion(DependencyItem dependency, IReadOnlyDictionary<string, string> currentManagedVersions)
+    private string GetCurrentVersion(
+        DependencyItem dependency,
+        IReadOnlyDictionary<string, string> currentManagedVersions,
+        bool useMavenConflictResolution)
     {
-        if (!string.IsNullOrWhiteSpace(dependency.RequestedVersion))
-            return dependency.RequestedVersion.Trim();
+        string requested = dependency.RequestedVersion.Trim();
+
+        // Preserve Gradle's previous handling of explicitly requested versions. In Maven,
+        // however, an unresolved property such as ${grpc.version} must fall back to the
+        // effective project dependencyManagement version when one is available.
+        if (!string.IsNullOrWhiteSpace(requested))
+        {
+            if (!useMavenConflictResolution || !requested.Contains("${", StringComparison.Ordinal) || IsUsableVersion(requested))
+                return requested;
+        }
 
         string ga = GetGa(dependency.Group, dependency.Artifact);
-        if (currentManagedVersions.TryGetValue(ga, out string? managedVersion))
+        if (currentManagedVersions.TryGetValue(ga, out string? managedVersion) &&
+            (!useMavenConflictResolution || IsUsableVersion(managedVersion)))
             return managedVersion;
+
+        if (useMavenConflictResolution)
+            return IsUsableVersion(dependency.CurrentManagedVersion ?? "") ? dependency.CurrentManagedVersion! : "";
 
         return dependency.CurrentManagedVersion ?? "";
     }
 
-    private string ResolveVersion(PomDependency dependency, IReadOnlyDictionary<string, string> currentManagedVersions)
+    private string ResolveVersion(
+        PomDependency dependency,
+        IReadOnlyDictionary<string, string> currentManagedVersions,
+        bool useMavenConflictResolution)
     {
-        string ga = GetGa(dependency.Group, dependency.Artifact);
-        if (currentManagedVersions.TryGetValue(ga, out string? bootManagedVersion) &&
-            IsUsableVersion(bootManagedVersion))
-            return bootManagedVersion;
+        // Maven dependencyManagement applies to dependencies declared by the current
+        // project, not arbitrary transitive dependencies declared by third-party POMs.
+        // Their own effective dependencyManagement has already been applied in
+        // ApplyDependencyManagement when their containing POM was loaded.
+        if (!useMavenConflictResolution)
+        {
+            string ga = GetGa(dependency.Group, dependency.Artifact);
+            if (currentManagedVersions.TryGetValue(ga, out string? projectManagedVersion) &&
+                IsUsableVersion(projectManagedVersion))
+                return projectManagedVersion;
+        }
+
         return dependency.Version ?? "";
     }
 
@@ -334,6 +411,7 @@ internal sealed class HiddenDependencyResolver
 
             if (managedDependenciesElement is not null)
             {
+                var importedManaged = new Dictionary<string, PomDependency>(StringComparer.OrdinalIgnoreCase);
                 var localManaged = new List<PomDependency>();
                 foreach (XElement dependencyElement in managedDependenciesElement.Elements().Where(item => item.Name.LocalName == "dependency"))
                 {
@@ -349,7 +427,8 @@ internal sealed class HiddenDependencyResolver
                         {
                             PomModel imported = await LoadPomModelAsync(
                                 dependency.Group, dependency.Artifact, dependency.Version!, cancellationToken);
-                            Copy(imported.ManagedDependencies, managed);
+                            foreach ((string key, PomDependency value) in imported.ManagedDependencies)
+                                importedManaged.TryAdd(key, value); // First imported BOM wins.
                         }
                         catch (OperationCanceledException)
                         {
@@ -366,9 +445,17 @@ internal sealed class HiddenDependencyResolver
                     }
                 }
 
-                // Entries declared directly by this POM override imported BOM and inherited entries.
+                // Imported BOM entries override inherited parent management. The first
+                // imported BOM wins on duplicates; local entries override all imports.
+                foreach ((string key, PomDependency value) in importedManaged)
+                    managed[key] = value;
                 foreach (PomDependency dependency in localManaged)
-                    managed[dependency.ManagementKey] = dependency;
+                {
+                    if (managed.TryGetValue(dependency.ManagementKey, out PomDependency? inherited))
+                        managed[dependency.ManagementKey] = MergeManagedDependency(inherited, dependency);
+                    else
+                        managed[dependency.ManagementKey] = dependency;
+                }
             }
 
             XElement? dependenciesElement = Child(project, "dependencies");
@@ -391,6 +478,15 @@ internal sealed class HiddenDependencyResolver
             _loadingModels.Remove(coordinate);
         }
     }
+
+    private static PomDependency MergeManagedDependency(PomDependency inherited, PomDependency overriding) =>
+        overriding with
+        {
+            Version = overriding.Version ?? inherited.Version,
+            Scope = string.IsNullOrWhiteSpace(overriding.Scope) ? inherited.Scope : overriding.Scope,
+            Optional = overriding.Optional || inherited.Optional,
+            Exclusions = Union(inherited.Exclusions, overriding.Exclusions)
+        };
 
     private static PomDependency ApplyDependencyManagement(
         PomDependency dependency,
@@ -565,14 +661,17 @@ internal sealed class HiddenDependencyResolver
         string Version,
         int Depth,
         string Path,
-        HashSet<string> Exclusions);
+        HashSet<string> Exclusions,
+        bool IsRuntimeDependency);
 
-    private sealed class ResolvedNode(string group, string artifact, string version, string path)
+    private sealed class ResolvedNode(string group, string artifact, string version, string path, int depth, bool isRuntimeDependency)
     {
         public string Group { get; } = group;
         public string Artifact { get; } = artifact;
         public string Version { get; set; } = version;
         public string Path { get; set; } = path;
+        public int Depth { get; set; } = depth;
+        public bool IsRuntimeDependency { get; set; } = isRuntimeDependency;
     }
 
     private static class MavenVersionComparer

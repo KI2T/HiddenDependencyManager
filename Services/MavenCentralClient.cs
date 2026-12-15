@@ -9,6 +9,7 @@ internal sealed class MavenCentralClient : IDisposable
     private const string BaseUrl = "https://repo.maven.apache.org/maven2";
     private static readonly TimeSpan MetadataCacheLifetime = TimeSpan.FromHours(6);
     private static readonly TimeSpan PomCacheLifetime = TimeSpan.FromDays(7);
+    private static readonly TimeSpan JarCacheLifetime = TimeSpan.FromDays(30);
     private readonly HttpClient _httpClient;
     private readonly HttpCache _cache;
     private readonly Action<string, string>? _log;
@@ -18,7 +19,7 @@ internal sealed class MavenCentralClient : IDisposable
         _cache = cache;
         _log = log;
         _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(35) };
-        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("HiddenDependencyManager/0.5 (Gradle dependency analyzer)");
+        _httpClient.DefaultRequestHeaders.UserAgent.ParseAdd("HiddenDependencyManager/0.6 (Gradle/Maven dependency analyzer)");
     }
 
     public async Task<IReadOnlyList<string>> GetVersionsAsync(string group, string artifact, CancellationToken cancellationToken)
@@ -48,6 +49,41 @@ internal sealed class MavenCentralClient : IDisposable
         string escapedVersion = Uri.EscapeDataString(version);
         string relativePath = $"{groupPath}/{escapedArtifact}/{escapedVersion}/{escapedArtifact}-{escapedVersion}.pom";
         return await GetTextAsync($"{BaseUrl}/{relativePath}", PomCacheLifetime, cancellationToken);
+    }
+
+    public async Task<byte[]> GetJarAsync(string group, string artifact, string version, CancellationToken cancellationToken)
+    {
+        ValidateCoordinatePart(group, nameof(group));
+        ValidateCoordinatePart(artifact, nameof(artifact));
+        ValidateCoordinatePart(version, nameof(version));
+
+        string groupPath = string.Join('/', group.Split('.').Select(Uri.EscapeDataString));
+        string escapedArtifact = Uri.EscapeDataString(artifact);
+        string escapedVersion = Uri.EscapeDataString(version);
+        string url = $"{BaseUrl}/{groupPath}/{escapedArtifact}/{escapedVersion}/{escapedArtifact}-{escapedVersion}.jar";
+        string cacheKey = "binary:" + url;
+
+        byte[]? cached = await _cache.GetBytesAsync(cacheKey, cancellationToken);
+        if (cached is not null)
+        {
+            _log?.Invoke("CACHE", $"HIT JAR {group}:{artifact}:{version} ({cached.Length:N0} bytes)");
+            return cached;
+        }
+
+        _log?.Invoke("HTTP", $"GET JAR {url}");
+        using HttpResponseMessage response = await _httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+            throw new FileNotFoundException($"Maven Central does not contain a default JAR for {group}:{artifact}:{version}.");
+        response.EnsureSuccessStatusCode();
+        if (response.Content.Headers.ContentLength is long contentLength && contentLength > 200L * 1024 * 1024)
+            throw new InvalidDataException($"JAR is too large for automatic analysis ({contentLength:N0} bytes): {group}:{artifact}:{version}.");
+        byte[] content = await response.Content.ReadAsByteArrayAsync(cancellationToken);
+        if (content.Length == 0)
+            throw new InvalidDataException($"Maven Central returned an empty JAR for {group}:{artifact}:{version}.");
+
+        await _cache.SetBytesAsync(cacheKey, content, JarCacheLifetime, cancellationToken);
+        _log?.Invoke("HTTP", $"Cached JAR {group}:{artifact}:{version} ({content.Length:N0} bytes).");
+        return content;
     }
 
     private async Task<string> GetTextAsync(string url, TimeSpan lifetime, CancellationToken cancellationToken)
