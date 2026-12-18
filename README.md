@@ -14,6 +14,9 @@ Changing a version adds a line in "Pending changes" section for easy copypasting
 "Spring boot version" dropdown at the top allows changing Spring boot version. That allows tracking which spring components are compatible or not (not compatible will be highlighted in red)
 Its purpose is to manage components which version numbers dont match the spring boot version number directly (for example spring-beans or spring-expression) so you dont have to look it up in the version compatibility table yourself.
 
+Allows running a CVE report. Requires trivy installed with scan2html plugin
+
 Online retrieval data is cached but it's not a bulletproof mechanism and yet to be tweaked.
 
 The tool has not been tested properly so do it at your own risk.
+
