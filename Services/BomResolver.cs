@@ -180,6 +180,12 @@ internal sealed class BomResolver
         // Resolve property values after the current POM has been read.
         foreach ((string key, string value) in _activePropertyOverrides)
         {
+            // Maven model aliases describe the POM currently being resolved, not user
+            // overrides for a BOM. Applying the consuming project's project.version here
+            // would replace the BOM's own version (for example 4.0.10 with 1.1.4).
+            if (IsMavenModelProperty(key))
+                continue;
+
             if (properties.ContainsKey(key))
                 properties[key] = value;
         }
@@ -238,6 +244,17 @@ internal sealed class BomResolver
         _resolvedPomCache[coordinate] = new Dictionary<string, string>(managed, StringComparer.OrdinalIgnoreCase);
         return managed;
     }
+
+    private static bool IsMavenModelProperty(string key) =>
+        key.Equals("basedir", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("project", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("pom", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("project.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("pom.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("parent.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("maven.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("settings.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("env.", StringComparison.OrdinalIgnoreCase);
 
     private static string ResolveProperties(string value, IReadOnlyDictionary<string, string> properties, string projectVersion, int depth)
     {

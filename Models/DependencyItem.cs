@@ -1,5 +1,3 @@
-using System.Text.RegularExpressions;
-
 namespace HiddenDependencyManager.Models;
 
 internal sealed class DependencyItem
@@ -26,11 +24,34 @@ internal sealed class DependencyItem
     public bool JavaCompatibilityAnalyzed { get; set; }
     public string? JavaCompatibilityError { get; set; }
     public bool JavaArtifactFoundOnline { get; set; }
+    public string CveDisplay { get; set; } = "—";
+    public string CveTooltip { get; set; } = "No Trivy CVE scan has been run for this build file.";
 
     public bool IsUnverified => MetadataError is not null || ParseWarning is not null || BomVersion is null;
-    private string ComparisonVersion => !string.IsNullOrWhiteSpace(RequestedVersion) ? RequestedVersion : CurrentManagedVersion ?? "";
-    public bool IsIncompatibleWithBom => CompareReleaseLine(ComparisonVersion, BomVersion) == -1;
-    public bool IsOlderPatchThanBom => CompareReleaseLine(ComparisonVersion, BomVersion) == 1;
+    public string ComparisonVersion
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(SelectedVersion))
+                return SelectedVersion;
+            if (IsConcreteVersion(RequestedVersion))
+                return RequestedVersion;
+            return CurrentManagedVersion ?? string.Empty;
+        }
+    }
+    public bool IsBomAligned => !string.IsNullOrWhiteSpace(BomVersion) &&
+                                ComparisonVersion.Equals(BomVersion, StringComparison.OrdinalIgnoreCase);
+    public bool IsDifferentFromBomVersion => !string.IsNullOrWhiteSpace(BomVersion) &&
+                                             !string.IsNullOrWhiteSpace(ComparisonVersion) &&
+                                             !ComparisonVersion.Equals(BomVersion, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsConcreteVersion(string value) =>
+        !string.IsNullOrWhiteSpace(value) &&
+        !value.Contains("${", StringComparison.Ordinal) &&
+        !value.Contains('+') && !value.Contains('[') && !value.Contains(']') &&
+        !value.Equals("latest.release", StringComparison.OrdinalIgnoreCase) &&
+        !value.Equals("latest.integration", StringComparison.OrdinalIgnoreCase) &&
+        !value.Equals("latest", StringComparison.OrdinalIgnoreCase);
 
     public string CurrentVersion => !string.IsNullOrWhiteSpace(RequestedVersion) &&
                                     !RequestedVersion.Contains('$') && !RequestedVersion.Contains('+') &&
@@ -41,32 +62,16 @@ internal sealed class DependencyItem
             !string.IsNullOrWhiteSpace(RequestedVersion) ? "(variable / range)" : "(not specified)";
 
     public string DisplayArtifact => Artifact;
-    public string DisplayScope => BomVersion is null ? Scope + " (not in BOM)" : Scope;
+    public string DisplayScope => BomVersion is null ? Scope + " (not in Boot BOM)" : Scope;
 
-    // -1: different major/minor release line; 1: same line but lower patch; 0: no conflict detected.
-    private static int CompareReleaseLine(string requested, string? bom)
-    {
-        if (string.IsNullOrWhiteSpace(requested) || string.IsNullOrWhiteSpace(bom))
-            return 0;
-        Match requestedMatch = Regex.Match(requested, @"^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$");
-        Match bomMatch = Regex.Match(bom, @"^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)$");
-        if (!requestedMatch.Success || !bomMatch.Success)
-            return 0;
-        int requestedMajor = int.Parse(requestedMatch.Groups["major"].Value);
-        int requestedMinor = int.Parse(requestedMatch.Groups["minor"].Value);
-        int bomMajor = int.Parse(bomMatch.Groups["major"].Value);
-        int bomMinor = int.Parse(bomMatch.Groups["minor"].Value);
-        if (requestedMajor != bomMajor || requestedMinor != bomMinor)
-            return -1;
-        return int.Parse(requestedMatch.Groups["patch"].Value) < int.Parse(bomMatch.Groups["patch"].Value) ? 1 : 0;
-    }
+
 }
 
 internal sealed class VersionOption
 {
     public required string Version { get; init; }
     public bool IsBomPreferred { get; init; }
-    public string Display => IsBomPreferred ? Version + "   ★ BOM" : Version;
+    public string Display => IsBomPreferred ? Version + "   ★ Spring Boot BOM" : Version;
 }
 
 internal sealed class BuildFileAnalysis

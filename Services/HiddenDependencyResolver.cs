@@ -152,7 +152,7 @@ internal sealed class HiddenDependencyResolver
                 if (dependency.Optional || IsNonTransitiveScope(dependency.Scope))
                     continue;
 
-                string resolvedVersion = ResolveVersion(dependency, currentManagedVersions, useMavenConflictResolution);
+                string resolvedVersion = ResolveVersion(dependency, currentManagedVersions);
                 if (!IsUsableVersion(resolvedVersion))
                 {
                     _log?.Invoke("WARN", $"Skipped {ga} declared by {coordinate}: no fixed version was found in dependencyManagement or the dependency POM.");
@@ -283,20 +283,15 @@ internal sealed class HiddenDependencyResolver
 
     private string ResolveVersion(
         PomDependency dependency,
-        IReadOnlyDictionary<string, string> currentManagedVersions,
-        bool useMavenConflictResolution)
+        IReadOnlyDictionary<string, string> currentManagedVersions)
     {
-        // Maven dependencyManagement applies to dependencies declared by the current
-        // project, not arbitrary transitive dependencies declared by third-party POMs.
-        // Their own effective dependencyManagement has already been applied in
-        // ApplyDependencyManagement when their containing POM was loaded.
-        if (!useMavenConflictResolution)
-        {
-            string ga = GetGa(dependency.Group, dependency.Artifact);
-            if (currentManagedVersions.TryGetValue(ga, out string? projectManagedVersion) &&
-                IsUsableVersion(projectManagedVersion))
-                return projectManagedVersion;
-        }
+        // The consuming project's dependencyManagement overrides versions declared
+        // by transitive dependency POMs. If the project does not manage this artifact,
+        // retain the version from the dependency's effective POM.
+        string ga = GetGa(dependency.Group, dependency.Artifact);
+        if (currentManagedVersions.TryGetValue(ga, out string? projectManagedVersion) &&
+            IsUsableVersion(projectManagedVersion))
+            return projectManagedVersion;
 
         return dependency.Version ?? "";
     }

@@ -132,7 +132,9 @@ internal static class PomFileParser
             ImportedMavenBoms = importedBoms,
             SpringBootVersion = bootVersion,
             HasSpringBootBomManagement = hasBootManagement,
-            PropertyOverrides = properties,
+            PropertyOverrides = properties
+                .Where(pair => !IsMavenModelProperty(pair.Key))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase),
             ManagedVersions = managedVersions,
             Dependencies = dependencies,
             Warnings = warnings
@@ -210,6 +212,17 @@ internal static class PomFileParser
         }
         return result;
     }
+
+    private static bool IsMavenModelProperty(string key) =>
+        key.Equals("basedir", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("project", StringComparison.OrdinalIgnoreCase) ||
+        key.Equals("pom", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("project.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("pom.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("parent.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("maven.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("settings.", StringComparison.OrdinalIgnoreCase) ||
+        key.StartsWith("env.", StringComparison.OrdinalIgnoreCase);
 
     private static int Line(XElement element) => (element as IXmlLineInfo)?.HasLineInfo() == true ? ((IXmlLineInfo)element).LineNumber : 0;
     private static XElement? Child(XElement? element, string name) => element?.Elements().FirstOrDefault(e => e.Name.LocalName == name);
